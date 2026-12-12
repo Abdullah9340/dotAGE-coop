@@ -244,6 +244,15 @@ namespace DotAgeCoop.Net
         {
             switch (type)
             {
+                case CoopMessageType.BuildingPlaced:
+                case CoopMessageType.FirstBuildingPlaced:
+                case CoopMessageType.BuildingRemoved:
+                case CoopMessageType.BuildingFingerprint:
+                case CoopMessageType.BuildingPlaceRejected:
+                case CoopMessageType.WorldBuildingsSnapshot:
+                case CoopMessageType.TerrainChanged:
+                case CoopMessageType.TerrainSnapshot:
+                case CoopMessageType.PipOrderApplied:
                 case CoopMessageType.DialogueReadyStatus:
                 case CoopMessageType.DialogueAdvance:
                 case CoopMessageType.PassTurnReadyStatus:

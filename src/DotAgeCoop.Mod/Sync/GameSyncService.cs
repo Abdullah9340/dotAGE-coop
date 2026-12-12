@@ -10,7 +10,7 @@ using UnityEngine;
 namespace DotAgeCoop.Sync
 {
 
-    public sealed class GameSyncService
+    public sealed partial class GameSyncService
     {
         private readonly CoopSession _session;
         private readonly MelonLogger.Instance _log;
@@ -51,10 +51,13 @@ namespace DotAgeCoop.Sync
             _session = session;
             _log = log;
             _session.MessageReceived += OnMessage;
+            _session.LobbyEnded += OnReturnedToMain;
         }
 
         public void Tick()
         {
+            try { TickMapRepair(); }
+            catch (Exception ex) { _log.Warning("[World] Map check: " + ex.Message); }
             if (_foodBanUiDirty && Time.unscaledTime >= _foodBanUiRetryAt)
             {
                 _foodBanUiDirty = false;
@@ -152,6 +155,9 @@ namespace DotAgeCoop.Sync
 
         public void OnReturnedToMain()
         {
+            _mapRepair.Reset();
+            _nextMapCheck = 0;
+            _placementNotice = null;
             _resourcesDirty = false;
             _applyingRemote = false;
             _applyingTerrain = false;
@@ -236,25 +242,11 @@ namespace DotAgeCoop.Sync
             if (building == null || building.terrain == null || building.terrain.cell == null || building.definition == null)
                 return;
 
-            BuildingPlacementPayload data = default(BuildingPlacementPayload);
-            data.TerrainI = building.terrain.cell.i;
-            data.TerrainJ = building.terrain.cell.j;
-            data.BuildingDefId = building.definition.ID;
-            data.BuildingStage = building.CurrentBuildingStage;
             bool first = Game.I != null && Game.I.isPerformingFirstPlacement;
-            bool instant = first || building.isInstantBonus || building.IsBuilt;
-            if (instant)
-                data.Flags = CoopProtocol.BuildingFlagInstant;
-            else if (building.IsWip)
-                data.Flags = CoopProtocol.BuildingFlagWip;
-            else
-                data.Flags = 0;
-            data.BuilderUids = CaptureBuilderUids(building);
-
+            var data = CapturePlacement(building, first);
+            BroadcastTerrainTileIfSafe(building.terrain);
             BroadcastBuildingPlaced(data, isFirst: first);
             BroadcastResourcesSnapshot();
-
-            BroadcastTerrainTileIfSafe(building.terrain);
 
             try
             {
@@ -268,17 +260,18 @@ namespace DotAgeCoop.Sync
             }
         }
 
-        public void OnHostBuildingDestroyed(Building building, bool clearForReset)
+        public void OnHostBuildingDestroyed(Building building)
         {
-            if (!_session.Active || !_session.IsHost || _applyingRemote || clearForReset)
-                return;
-if (building == null || building.terrain == null || building.terrain.cell == null)
+            if (!_session.Active || !_session.IsHost || _applyingRemote ||
+                building == null || building.terrain == null || building.terrain.cell == null)
                 return;
 
             BuildingRemovedPayload data = default(BuildingRemovedPayload);
             data.TerrainI = building.terrain.cell.i;
             data.TerrainJ = building.terrain.cell.j;
 
+            BroadcastTerrainTileIfSafe(building.terrain);
+            ScheduleReachableBordersRefresh();
             _session.Broadcast(CoopMessageType.BuildingRemoved, CoopProtocol.PackBuildingRemoved(data));
             _log.Msg("[World] BuildingRemoved " + data.TerrainI + "," + data.TerrainJ);
             BroadcastResourcesSnapshot();
@@ -586,6 +579,7 @@ if (building == null || building.terrain == null || building.terrain.cell == nul
             _applyingTerrain = true;
             try
             {
+                ScheduleReachableBordersRefresh();
                 if (ApplyOneTerrainTile(tile))
                     _log.Msg("[World] Applied TerrainChanged " + tile.TerrainI + "," + tile.TerrainJ +
                              " def=" + tile.DefId + " h=" + tile.Height);
@@ -622,6 +616,7 @@ if (building == null || building.terrain == null || building.terrain.cell == nul
                     if (ApplyOneTerrainTile(tiles[i]))
                         applied++;
                 }
+                ScheduleReachableBordersRefresh();
                 _log.Msg("[World] Applied TerrainSnapshot " + applied + "/" + tiles.Length);
             }
             catch (Exception ex)
@@ -862,35 +857,19 @@ if (building == null || building.terrain == null || building.terrain.cell == nul
 
         private BuildingPlacementPayload[] CaptureAllBuildingsForSnapshot()
         {
-            List<BuildingPlacementPayload> list = new List<BuildingPlacementPayload>(64);
-            List<Building> buildings = Game.I.buildingsHandler.AllBuildings();
-            if (buildings == null)
-                return new BuildingPlacementPayload[0];
-
-            for (int i = 0; i < buildings.Count; i++)
+            var list = new List<BuildingPlacementPayload>(64);
+            // Read tile occupancy directly. AllBuildings() can omit a cancelled
+            // upgrade's hidden predecessor or a stale reference after demolition.
+            foreach (var terrain in Game.I.mapController.GetAllInnerTerrains())
             {
-                Building b = buildings[i];
-                if (b == null || b.definition == null || b.terrain == null || b.terrain.cell == null)
+                if (terrain == null || terrain.cell == null)
                     continue;
-                if (b.IsState(BuildingState.Planning))
+                var b = terrain.Building;
+                if (b != null && b.IsState(BuildingState.Planning))
+                    b = terrain.HasHiddenBuilding ? terrain.HiddenBuilding : null;
+                if (b == null || b.definition == null || b.IsState(BuildingState.Planning))
                     continue;
-
-                BuildingPlacementPayload data = default(BuildingPlacementPayload);
-                data.TerrainI = b.terrain.cell.i;
-                data.TerrainJ = b.terrain.cell.j;
-                data.BuildingDefId = b.definition.ID;
-                data.BuildingStage = b.CurrentBuildingStage;
-
-                bool instant = b.IsBuilt || b.isInstantBonus || b.IsState(BuildingState.Ruins);
-                if (instant)
-                    data.Flags = CoopProtocol.BuildingFlagInstant;
-                else if (b.IsWip)
-                    data.Flags = CoopProtocol.BuildingFlagWip;
-                else
-                    data.Flags = 0;
-
-                data.BuilderUids = instant ? new int[0] : CaptureBuilderUids(b);
-                list.Add(data);
+                list.Add(CapturePlacement(b, false));
             }
 
             return list.ToArray();
@@ -922,42 +901,47 @@ if (building == null || building.terrain == null || building.terrain.cell == nul
             try
             {
                 Game game = Game.I;
-                game.hasPlacedFirst = true;
-                game.isPerformingFirstPlacement = false;
-                if (game.BuildingPlacementHandler != null)
-                    game.BuildingPlacementHandler.HideAndDeselect(ignoreTutorial: true);
-
-                BuildingPlacementPayload[] buildings = snap.Buildings ?? new BuildingPlacementPayload[0];
-                int removed = RemoveClientBuildingsMissingFromSnapshot(buildings);
+                var buildings = snap.Buildings;
+                // Validate the entire packet before removing any guest buildings.
+                if (buildings == null || buildings.Length == 0)
+                    return;
+                var cells = new HashSet<long>();
+                foreach (var item in buildings)
+                {
+                    if (!cells.Add(BuildingSyncRules.Cell(item.TerrainI, item.TerrainJ)) ||
+                        game.mapController.GetTerrainOrNull(item.TerrainI, item.TerrainJ) == null ||
+                        game.buildingsHandler.GetDefinitionByID(item.BuildingDefId) == null)
+                    {
+                        _log.Warning("[World] Ignored incompatible map snapshot");
+                        return;
+                    }
+                }
+                bool first = game.isPerformingFirstPlacement;
+                int removed = RemoveClientBuildingsMissingFromSnapshot(cells);
                 int applied = 0;
                 int failed = 0;
                 for (int i = 0; i < buildings.Length; i++)
                 {
-                    if (ApplyOneWorldBuilding(buildings[i]))
+                    if (ApplyOneWorldBuilding(buildings[i], out _))
                         applied++;
                     else
                         failed++;
                 }
 
-                try
-                {
-                    if (game.BuildingPlacementHandler != null)
-                        game.BuildingPlacementHandler.RecomputeDistances();
-                    game.mapController.RefreshReachableBorders(
-                        isFirstBuilding: false,
-                        passThruLoadingCheck: false,
-                        ignoreReachableDuringBuildingPhase: true);
-                }
-                catch
-                {
-                }
+                if (first && failed == 0)
+                    ModMain.Instance?.Bootstrap?.NotifyFirstDwellingMirrored();
 
-                ScheduleReachableBordersRefresh();
-                RestoreFrontMenusAfterClientPlace();
-                ScheduleFrontMenusRestore();
+                RefreshReachabilityAfterPlace(game);
+                if (game.BuildingPlacementHandler?.planningTerrain == null)
+                {
+                    RestoreFrontMenusAfterClientPlace();
+                    ScheduleFrontMenusRestore();
+                }
 
                 _pendingWorldSnapshot = null;
                 _pendingWorldSnapshotTries = 0;
+                if (failed > 0)
+                    _mapRepair.Request();
                 _log.Msg("[World] Applied WorldBuildingsSnapshot " + applied + "/" + buildings.Length +
                          " failed=" + failed + " removed=" + removed);
             }
@@ -986,62 +970,18 @@ if (building == null || building.terrain == null || building.terrain.cell == nul
             }
         }
 
-        private int RemoveClientBuildingsMissingFromSnapshot(BuildingPlacementPayload[] hostBuildings)
+        private int RemoveClientBuildingsMissingFromSnapshot(HashSet<long> keep)
         {
-            if (Game.I == null || Game.I.buildingsHandler == null || Game.I.mapController == null)
-                return 0;
-
-            HashSet<long> keep = new HashSet<long>();
-            if (hostBuildings != null)
-            {
-                for (int i = 0; i < hostBuildings.Length; i++)
-                {
-                    BuildingPlacementPayload b = hostBuildings[i];
-                    keep.Add(((long)b.TerrainI << 32) ^ (uint)b.TerrainJ);
-                }
-            }
-
             int removed = 0;
-            try
+            foreach (var terrain in Game.I.mapController.GetAllInnerTerrains())
             {
-                List<Building> all = Game.I.buildingsHandler.AllBuildings();
-                if (all == null)
-                    return 0;
-
-                List<Building> copy = new List<Building>(all);
-                for (int i = 0; i < copy.Count; i++)
-                {
-                    Building b = copy[i];
-                    if (b == null || b.terrain == null || b.terrain.cell == null)
-                        continue;
-                    if (b.IsState(BuildingState.Planning))
-                        continue;
-
-                    int ti = b.terrain.cell.i;
-                    int tj = b.terrain.cell.j;
-                    long key = ((long)ti << 32) ^ (uint)tj;
-                    if (keep.Contains(key))
-                        continue;
-
-                    try
-                    {
-                        b.FinalDestroy(forceClear: true, wasHidden: false, triggerRefresh: true, clearForReset: false);
-                        removed++;
-                    }
-                    catch
-                    {
-                        try { b.terrain.ClearBuilding(); removed++; }
-                        catch { }
-                    }
-                }
+                if (terrain == null || terrain.cell == null || terrain.Building == null ||
+                    terrain.Building.IsState(BuildingState.Planning) ||
+                    keep.Contains(BuildingSyncRules.Cell(terrain.cell.i, terrain.cell.j)))
+                    continue;
+                ClearMirroredCell(terrain);
+                removed++;
             }
-            catch (Exception ex)
-            {
-                _log.Warning("[World] RemoveClientBuildingsMissingFromSnapshot: " + ex.Message);
-            }
-
-            if (removed > 0)
-                _log.Msg("[World] STAGE HardSync removed " + removed + " extra client buildings");
             return removed;
         }
 
@@ -1050,11 +990,13 @@ if (building == null || building.terrain == null || building.terrain.cell == nul
             byte[] payload = _pendingWorldSnapshot;
             if (payload == null)
                 return;
+            _pendingWorldSnapshot = null;
             ApplyWorldBuildingsSnapshot(payload);
         }
 
-        private bool ApplyOneWorldBuilding(BuildingPlacementPayload data)
+        private bool ApplyOneWorldBuilding(BuildingPlacementPayload data, out bool changed)
         {
+            changed = false;
             Game game = Game.I;
             if (game == null || game.buildingsHandler == null || game.mapController == null)
                 return false;
@@ -1073,7 +1015,9 @@ if (building == null || building.terrain == null || building.terrain.cell == nul
                 return false;
             }
 
+            bool instant = (data.Flags & CoopProtocol.BuildingFlagInstant) != 0;
             if (terrain.HasBuilding() && terrain.Building != null &&
+                (instant || !terrain.Building.IsBuilt) &&
                 terrain.Building.definition != null &&
                 terrain.Building.definition.ID == data.BuildingDefId &&
                 !terrain.Building.IsState(BuildingState.Planning))
@@ -1083,10 +1027,8 @@ if (building == null || building.terrain == null || building.terrain.cell == nul
                 return true;
             }
 
-            if (terrain.HasBuilding())
-                terrain.ClearBuilding();
-
-            bool instant = (data.Flags & CoopProtocol.BuildingFlagInstant) != 0;
+            ClearMirroredCell(terrain);
+            changed = true;
             Building built = null;
 
             if (instant)
@@ -1264,6 +1206,10 @@ if (building == null || building.terrain == null || building.terrain.cell == nul
         {
             if (!GameBootstrapService.ClientShouldIgnoreRemoteGameplaySync())
                 return false;
+            if (type == CoopMessageType.BuildingPlaced || type == CoopMessageType.FirstBuildingPlaced ||
+                type == CoopMessageType.BuildingRemoved || type == CoopMessageType.WorldBuildingsSnapshot ||
+                type == CoopMessageType.TerrainSnapshot || type == CoopMessageType.TerrainChanged)
+                _mapRepair.Request();
             if (Time.frameCount % 180 == 0)
                 _log.Msg("[World] STAGE client: defer " + type + " (joining/generating)");
             return true;
@@ -1345,8 +1291,33 @@ if (building == null || building.terrain == null || building.terrain.cell == nul
 
         private void OnMessage(CSteamID remote, CoopMessageType type, byte[] payload)
         {
+            if (_pendingWorldSnapshot != null &&
+                (type == CoopMessageType.BuildingPlaced || type == CoopMessageType.FirstBuildingPlaced ||
+                 type == CoopMessageType.BuildingRemoved || type == CoopMessageType.WorldBuildingsSnapshot))
+            {
+                // Never replay an older whole-map snapshot over a newer placement.
+                _pendingWorldSnapshot = null;
+                _pendingWorldSnapshotTries = 0;
+                if (type != CoopMessageType.WorldBuildingsSnapshot)
+                    _mapRepair.Request();
+            }
+
             switch (type)
             {
+                case CoopMessageType.BuildingFingerprint:
+                    if (!_session.IsHost)
+                        CompareBuildings(payload);
+                    break;
+
+                case CoopMessageType.BuildingPlaceRejected:
+                    if (!_session.IsHost)
+                    {
+                        ScheduleReachableBordersRefresh();
+                        _placementNotice = CoopProtocol.ReadString(payload);
+                        _noticeUntil = Time.unscaledTime + 4f;
+                    }
+                    break;
+
                 case CoopMessageType.BuildingPlaceIntent:
                     if (_session.IsHost)
                         HandlePlaceIntent(remote, payload);
@@ -1416,6 +1387,12 @@ if (building == null || building.terrain == null || building.terrain.cell == nul
                 case CoopMessageType.WorldStateRequest:
                     if (_session.IsHost)
                     {
+                        if (CoopProtocol.ReadString(payload) == MapRequest)
+                        {
+                            try { SendMapRepair(remote); }
+                            catch (Exception ex) { _log.Warning("[World] Send map: " + ex.Message); }
+                            break;
+                        }
                         _log.Msg("[World] STAGE host: WorldStateRequest from " + remote.m_SteamID +
                                  " reason=" + CoopProtocol.ReadString(payload) +
                                  " — pushing terrain/buildings/resources/food/research/appearance/roster");
@@ -1480,38 +1457,68 @@ if (building == null || building.terrain == null || building.terrain.cell == nul
 
             try
             {
-                if (Game.I == null || Game.I.isPerformingFirstPlacement)
+                var game = Game.I;
+                // The host can be ready for the next day while a guest is still
+                // taking their turn. Only a shared barrier should block that guest.
+                if (game == null || game.isPerformingFirstPlacement || game.IsGeneratingGame ||
+                    game.IsCurrentlyLoading || HardSyncService.BlocksPlayInput ||
+                    GameBootstrapService.BlocksPlayInput || ModMain.Instance?.Bootstrap?.IsPeerLoadWaitActive == true ||
+                    ModMain.Instance?.TurnSync?.IsPassTurnPipelineActive == true)
                 {
-                    _log.Msg("[World] Ignoring client place during first placement");
+                    RejectPlacement(remote, data, "Waiting for the host to finish this phase");
                     return;
                 }
 
-                BuildingDefinition def = Game.I.buildingsHandler.GetDefinitionByID(data.BuildingDefId);
-                MapTerrain terrain = Game.I.mapController.GetTerrain(data.TerrainI, data.TerrainJ);
-                if (def == null || terrain == null)
+                var def = game.buildingsHandler.GetDefinitionByID(data.BuildingDefId);
+                var terrain = game.mapController.GetTerrainOrNull(data.TerrainI, data.TerrainJ);
+                var handler = game.BuildingPlacementHandler;
+                if (def == null || terrain == null || handler == null)
                 {
-                    _log.Warning("[World] Place intent invalid def/terrain");
+                    RejectPlacement(remote, data, "Building or tile unavailable");
                     return;
                 }
 
-                bool road;
-                bool req;
-                bool buildable;
-                bool upgrade;
-                if (!Game.I.BuildingPlacementHandler.CanBuildBuildingOn(def, terrain, out road, out req, out buildable, out upgrade))
+                // The game short-circuits validation for the local selected tile.
+                // Do not clear or confirm the host's temporary preview for another player.
+                if (handler.planningTerrain == terrain || handler.selectedTerrain == terrain ||
+                    (terrain.HasBuilding() && terrain.Building.IsState(BuildingState.Planning)))
                 {
-                    _log.Msg("[World] Place intent rejected by CanBuildBuildingOn from " + remote.m_SteamID);
+                    RejectPlacement(remote, data, "Host is previewing this tile");
                     return;
                 }
 
-                if (terrain.HasBuilding() && terrain.Building != null && terrain.Building.IsState(BuildingState.Planning))
-                    terrain.ClearBuilding();
+                handler.RecomputeDistances();
+                if (!handler.CanBuildBuildingOn(def, terrain, out bool road, out bool req,
+                    out bool buildable, out bool upgrade))
+                {
+                    string reason = BuildingSyncRules.ExplainRejection(terrain.HasBuilding(), road, req, buildable);
+                    RejectPlacement(remote, data, reason, terrain);
+                    return;
+                }
+
+                // Upgrades and tasks on an existing building are actions. Calling
+                // ActionPrepareHouse here would replace the underlying building.
+                if (terrain.HasBuilding())
+                {
+                    if ((!upgrade && !def.IsTask()) || !TryStartBuildingAction(terrain.Building, def,
+                        upgrade ? WorkAction.Upgrade : WorkAction.Task))
+                    {
+                        RejectPlacement(remote, data, "Action unavailable on this building", terrain);
+                        return;
+                    }
+                    BroadcastResourcesSnapshot();
+                    return;
+                }
 
                 Building built;
                 _applyingRemote = true;
                 try
                 {
-                    built = PlaceBuildingViaGameLogic(terrain, def, instantMode: false);
+                    built = def.IsTask()
+                        ? game.buildingsHandler.InstantBuildBuilding(terrain, def, 1, forceBuild: true,
+                            forceActive: false, forceFullDwelling: true, loading: false,
+                            autoCreatePavement: false, manualBuilding: true)
+                        : PlaceBuildingViaGameLogic(terrain, def, instantMode: def.IsPin);
                 }
                 finally
                 {
@@ -1520,33 +1527,19 @@ if (building == null || building.terrain == null || building.terrain.cell == nul
 
                 if (built == null)
                 {
-                    _log.Warning("[World] Host place-via-logic for client intent returned null");
+                    RejectPlacement(remote, data, "Could not start construction", terrain);
                     return;
                 }
-
-                data.Flags = 0;
-                data.BuilderUids = CaptureBuilderUids(built);
-                Game.I.mapController.RefreshReachableBorders(
-                    isFirstBuilding: false,
-                    passThruLoadingCheck: false,
-                    ignoreReachableDuringBuildingPhase: true);
-                BroadcastBuildingPlaced(data, isFirst: false);
-                BroadcastResourcesSnapshot();
-                try
-                {
-                    if (Game.I.researchHandler != null)
-                        Game.I.researchHandler.CheckResearchEnabling();
-                    if (ModMain.Instance != null && ModMain.Instance.ResearchSync != null)
-                        ModMain.Instance.ResearchSync.MarkDirty();
-                }
-                catch
-                {
-                }
+                OnHostBuildingConfirmed(built);
+                if (def.IsTask() && !TryStartBuildingAction(built, def, WorkAction.Task))
+                    RejectPlacement(remote, data, "Task could not start", terrain);
+                RefreshReachabilityAfterPlace(game);
             }
             catch (Exception ex)
             {
                 _applyingRemote = false;
                 _log.Error("[World] HandlePlaceIntent: " + ex);
+                RejectPlacement(remote, data, "Placement failed");
             }
         }
 
@@ -1562,107 +1555,26 @@ if (building == null || building.terrain == null || building.terrain.cell == nul
             _applyingRemote = true;
             try
             {
-                Game game = Game.I;
-                if (game == null || game.buildingsHandler == null || game.mapController == null)
-                    return;
-
-                BuildingDefinition def = game.buildingsHandler.GetDefinitionByID(data.BuildingDefId);
-                if (def == null && game.researchRandomizer != null)
-                    def = game.researchRandomizer.StartingDwelling;
-                if (def == null)
+                var game = Game.I;
+                bool first = game != null && game.isPerformingFirstPlacement;
+                if (first)
+                    data.Flags |= CoopProtocol.BuildingFlagInstant;
+                if (!ApplyOneWorldBuilding(data, out bool changed))
                 {
-                    _log.Warning("[World] Unknown building def " + data.BuildingDefId);
+                    _mapRepair.Request();
                     return;
                 }
 
-                MapTerrain terrain = game.mapController.GetTerrain(data.TerrainI, data.TerrainJ);
-                if (terrain == null)
+                if (first)
+                    ModMain.Instance?.Bootstrap?.NotifyFirstDwellingMirrored();
+                if (!changed)
                 {
-                    _log.Warning("[World] Missing terrain " + data.TerrainI + "," + data.TerrainJ);
+                    ScheduleReachableBordersRefresh();
                     return;
-                }
-
-                if (terrain.HasBuilding() && terrain.Building != null &&
-                    terrain.Building.definition != null &&
-                    terrain.Building.definition.ID == data.BuildingDefId &&
-                    !terrain.Building.IsState(BuildingState.Planning))
-                {
-                    bool wasFirst = game.isPerformingFirstPlacement;
-                    if (wasFirst)
-                        game.hasPlacedFirst = true;
-                    EnsureBuildersAssigned(terrain.Building, data.BuilderUids);
-                    ApplyConstructionProgress(terrain.Building, data);
-                    if (wasFirst && ModMain.Instance != null && ModMain.Instance.Bootstrap != null)
-                    {
-                        try { ModMain.Instance.Bootstrap.NotifyFirstDwellingMirrored(); }
-                        catch { }
-                    }
-
-                    RefreshReachabilityAfterPlace(game);
-                    return;
-                }
-
-                if (game.BuildingPlacementHandler != null)
-                    game.BuildingPlacementHandler.HideAndDeselect(ignoreTutorial: true);
-
-                if (terrain.HasBuilding())
-                    terrain.ClearBuilding();
-
-                bool instant = (data.Flags & CoopProtocol.BuildingFlagInstant) != 0 ||
-                               game.isPerformingFirstPlacement;
-
-                Building built = null;
-                if (instant)
-                {
-                    try
-                    {
-                        int terrainId = MapController.MapId(data.TerrainI, data.TerrainJ);
-                        built = game.buildingsHandler.InstantBuildBuildingForLoading(
-                            terrainId, data.BuildingDefId, min_value: 1, forceBuild: true,
-                            autoCreatePavement: false);
-                    }
-                    catch
-                    {
-                    }
-
-                    if (built == null)
-                    {
-                        try
-                        {
-                            built = game.buildingsHandler.InstantBuildBuilding(
-                                terrain, def, min_value: 1, forceBuild: true, forceActive: false,
-                                forceFullDwelling: true, loading: true, autoCreatePavement: false,
-                                manualBuilding: false, forLoading: true);
-                        }
-                        catch
-                        {
-                        }
-                    }
-                }
-
-                if (built == null)
-                    built = PlaceBuildingViaGameLogic(terrain, def, instant, data.BuilderUids);
-
-                if (built == null)
-                {
-                    _log.Warning("[World] Client place-via-logic returned null");
-                    return;
-                }
-
-                bool wasFirstPlacement = game.isPerformingFirstPlacement;
-                if (wasFirstPlacement)
-                    game.hasPlacedFirst = true;
-
-                ApplyConstructionProgress(built, data);
-
-                if (wasFirstPlacement && ModMain.Instance != null && ModMain.Instance.Bootstrap != null)
-                {
-                    try { ModMain.Instance.Bootstrap.NotifyFirstDwellingMirrored(); }
-                    catch { }
                 }
 
                 RefreshReachabilityAfterPlace(game);
-
+                bool instant = (data.Flags & CoopProtocol.BuildingFlagInstant) != 0;
                 bool skipHeavyUi = _bulkWorldApply ||
                     (ModMain.Instance != null && ModMain.Instance.Bootstrap != null &&
                      ModMain.Instance.Bootstrap.ShowWaitingPrompt);
@@ -1671,7 +1583,7 @@ if (building == null || building.terrain == null || building.terrain.cell == nul
                 _log.Msg("[World] Applied BuildingPlaced " + data.TerrainI + "," + data.TerrainJ +
                          (instant ? " (instant)" : " (planned)") + " builders=" + builders);
 
-                if (!skipHeavyUi)
+                if (!skipHeavyUi && game.BuildingPlacementHandler?.planningTerrain == null)
                 {
                     RestoreFrontMenusAfterClientPlace();
                     ScheduleFrontMenusRestore();
@@ -1679,6 +1591,7 @@ if (building == null || building.terrain == null || building.terrain.cell == nul
             }
             catch (Exception ex)
             {
+                _mapRepair.Request();
                 _log.Error("[World] ApplyBuildingPlaced: " + ex);
             }
             finally
@@ -1691,7 +1604,7 @@ if (building == null || building.terrain == null || building.terrain.cell == nul
         {
             try
             {
-                if (Game.I == null)
+                if (Game.I == null || Game.I.BuildingPlacementHandler?.planningTerrain != null)
                     return;
 
                 if (Game.I.researchHandler != null)
@@ -1816,9 +1729,10 @@ if (building == null || building.terrain == null || building.terrain.cell == nul
 
             bool forceBuilders = forcedBuilderUids != null && forcedBuilderUids.Length > 0;
             bool doBookWorker;
-            if (forceBuilders)
+            if (forcedBuilderUids != null)
             {
-                doBookWorker = !instantMode;
+                // An explicit empty roster means nobody was assigned on the host.
+                doBookWorker = forceBuilders && !instantMode;
             }
             else
             {
@@ -1936,14 +1850,8 @@ if (building == null || building.terrain == null || building.terrain.cell == nul
                 if (terrain == null)
                     return;
 
-                if (terrain.HasBuilding() && terrain.Building != null)
-                {
-                    terrain.Building.FinalDestroy(forceClear: true, wasHidden: false, triggerRefresh: true, clearForReset: false);
-                }
-                else
-                {
-                    terrain.ClearBuilding();
-                }
+                ClearMirroredCell(terrain);
+                ScheduleReachableBordersRefresh();
 
                 _log.Msg("[World] Applied BuildingRemoved " + data.TerrainI + "," + data.TerrainJ);
             }

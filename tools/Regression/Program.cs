@@ -90,14 +90,24 @@ class Program
         dialogue.Tick();
         Check(dialogue.ShowWaitingPrompt && waiting.clicked == 0, "slow reader is never auto-skipped");
         int before = Sent(DialogueAdvance);
-        dialogue.ReleaseWaitingClicks();
-        Check(waiting.clicked == 1 && Sent(DialogueAdvance) == before, "F9 releases only the host click");
+        Receive(DialoguePresence, CoopProtocol.PackDialogueReadyStatus(waiting.key, 1, 1));
+        Time.unscaledTime += 8;
+        dialogue.Tick();
+        Check(waiting.clicked == 0 && Sent(DialoguePresence) >= 2, "slow reader presence keeps a shared box open");
+        Receive(DialoguePresence, CoopProtocol.PackDialogueReadyStatus(waiting.key, 0, 1));
+        Time.unscaledTime += 6;
+        dialogue.Tick();
+        Receive(DialoguePresence, CoopProtocol.PackDialogueReadyStatus(waiting.key, 0, 1));
+        Check(waiting.clicked == 1 && Sent(DialogueAdvance) == before, "confirmed host-only click finishes automatically");
         var unread = Show("unread");
         Receive(DialogueReady, "guest_only");
-        dialogue.ReleaseWaitingClicks();
+        Time.unscaledTime += 1;
+        dialogue.Tick();
+        Time.unscaledTime += 6;
+        dialogue.Tick();
         Check(unread.clicked == 0 && steam.Sent.Last().Target == 2 &&
               CoopProtocol.ReadString(steam.Sent.Last().Data) == "guest_only",
-              "F9 releases a guest-only vote without dismissing an unread host box");
+              "automatic guest-only acknowledgement leaves an unread host box alone");
         dialogue.ShouldAllowComplete(unread, false);
         steam.Members.Remove(2);
         steam.PeerLeft(new CSteamID(2));
@@ -124,12 +134,24 @@ class Program
         FocusGroupStatics.CurrentlyFocused = new FocusGroupStatics { IgnoreSpecialFocus = true };
         Receive(DialogueAdvance, box.key);
         Check(box.clicked == 0, "focus has not accepted the completion yet");
+        Time.unscaledTime += 10;
+        dialogue.Tick();
         FocusGroupStatics.CurrentlyFocused = null;
         dialogue.Tick();
         Receive(DialogueAdvance, box.key);
         Check(box.clicked == 1, "retry after focus clears and ignore duplicate advance");
 
+        Receive(DialoguePresence, box.key);
+        Check(steam.Sent.Last().Type == DialoguePresence &&
+              CoopProtocol.TryReadDialogueReadyStatus(steam.Sent.Last().Data, out var report) &&
+              report.ReadyCount == 1, "guest reports a visible step");
+        Receive(DialoguePresence, "different");
+        Check(CoopProtocol.TryReadDialogueReadyStatus(steam.Sent.Last().Data, out report) &&
+              report.ReadyCount == 0, "guest reports a different step");
         GameBootstrapService.BlocksPlayInput = true;
+        Receive(DialoguePresence, "different");
+        Check(CoopProtocol.TryReadDialogueReadyStatus(steam.Sent.Last().Data, out report) &&
+              report.ReadyCount == 1, "loading is not evidence of a missing step");
         bool result = true;
         Check(LobbyInputBlockPatches.GetMouseButtonDownPrefix(0, ref result) &&
               LobbyInputBlockPatches.GetMouseButtonPrefix(0, ref result) &&
@@ -139,11 +161,7 @@ class Program
         LobbyOverlay.BlocksGameInput = true;
         Check(!LobbyInputBlockPatches.GetMouseButtonDownPrefix(0, ref result), "lobby retains mouse priority");
         LobbyOverlay.BlocksGameInput = false;
-        dialogue.ClickVisibleDialogue();
-        Check(box.clicked == 2, "keyboard fallback invokes the visible dialogue");
         box.RequiresClickToAdvance = false;
-        dialogue.ClickVisibleDialogue();
-        Check(box.clicked == 2, "keyboard fallback leaves task prompts untouched");
         Check(!LobbyInputBlockPatches.GetMouseButtonDownPrefix(0, ref result), "task prompt keeps world block");
         GameBootstrapService.BlocksPlayInput = false;
         steam.PeerLeft(new CSteamID(1));
@@ -307,6 +325,112 @@ class Program
         finally { guest.Leave(); host.Leave(); }
     }
 
+    static void MapChecks()
+    {
+        Check(!BuildingSyncRules.IsRemoval(false, false, true), "hovering a preview never demolishes a building");
+        Check(!BuildingSyncRules.IsRemoval(false, true, false), "upgrade cleanup leaves replacement visible");
+        Check(!BuildingSyncRules.IsRemoval(true, false, false), "reset does not replicate a demolition");
+        Check(BuildingSyncRules.IsRemoval(false, false, false), "actual demolition replicates");
+        var a = new BuildingPlacementPayload { TerrainI = 1, TerrainJ = 4, BuildingDefId = 8 };
+        var b = new BuildingPlacementPayload { TerrainI = 2, TerrainJ = 3, BuildingDefId = 9 };
+        int Hash(params BuildingPlacementPayload[] items) => BuildingSyncRules.Fingerprint(items);
+        int host = Hash(a, b);
+        Check(host == Hash(b, a), "different enumeration order does not trigger repairs");
+        Check(host != Hash(a), "missing building detected");
+        b.BuildingStage++;
+        Check(host != Hash(a, b), "different construction stage detected");
+        var tile = new TerrainTilePayload { TerrainI = 1, TerrainJ = 2, DefId = 3, AdditionalDefIds = new[] { 5, 7 } };
+        int terrain = BuildingSyncRules.TerrainFingerprint(new[] { tile });
+        tile.AdditionalDefIds = new[] { 7, 5 };
+        Check(terrain == BuildingSyncRules.TerrainFingerprint(new[] { tile }), "trait ordering is cosmetic");
+        tile.DefId++;
+        Check(terrain != BuildingSyncRules.TerrainFingerprint(new[] { tile }), "terrain differences trigger reconciliation");
+        var repair = new MapRepair();
+        repair.Observe(host, Hash(a));
+        Check(!repair.TakeRequest(1, true), "one in-flight placement does not cause a refresh");
+        repair.Observe(host, host);
+        repair.Observe(host, Hash(a));
+        Check(!repair.TakeRequest(2, true), "transient disagreement cleared on convergence");
+        repair.Observe(host, Hash(a));
+        Check(!repair.TakeRequest(3, false) && repair.TakeRequest(4, true), "persistent difference repairs once safe");
+        repair.Request();
+        Check(!repair.TakeRequest(5, true) && repair.TakeRequest(17, true), "repair requests coalesced");
+        repair.Request();
+        repair.Reset();
+        Check(!repair.TakeRequest(40, true), "no repair leaks across sessions");
+
+        var order = new PipOrderPayload { BuildingDefId = 8, ActionBuildingDefId = 12, ExchangeId = -1 };
+        var packet = CoopProtocol.PackPipOrder(order);
+        Check(CoopProtocol.TryReadPipOrder(packet, out var decoded) && decoded.ActionBuildingDefId == 12 &&
+              decoded.BuildingDefId == 8, "upgrade target distinct from original building");
+        Check(CoopProtocol.TryReadPipOrder(packet[..^4], out var old) && old.ActionBuildingDefId == 0 &&
+              old.ExchangeId == -1, "legacy order remains readable");
+        var roster = CoopProtocol.PackMorningRoster("morning_1", new[] { order, old });
+        Check(CoopProtocol.TryReadMorningRoster(roster, out _, out var entries) &&
+              entries[0].ActionBuildingDefId == 12 && entries[1].ActionBuildingDefId == 0,
+              "mixed roster records retain upgrade target boundaries");
+    }
+
+    static void MapIntegration()
+    {
+        var host = new Program(true);
+        Game.Ready = true;
+        var tile = new MapTerrain { cell = (4, 8) };
+        var building = new Building { terrain = tile, CurrentBuildingStage = 3, IsWip = true };
+        building.definition.ID = 5;
+        tile.Building = building;
+        var unrelated = new MapTerrain { cell = (1, 2) };
+        Game.I.BuildingPlacementHandler.planningTerrain = unrelated;
+        var world = new GameSyncService(host.session);
+        world.Reject(2, tile);
+        Check(host.steam.Sent.All(p => p.Target == 2) && host.Sent(BuildingPlaceRejected) == 1 &&
+              host.Sent(TerrainChanged) == 1 && host.Sent(BuildingPlaced) == 1,
+              "rejection repairs only the requesting guest's tile");
+        Check(CoopProtocol.TryReadBuildingPlacement(host.steam.Sent.Last().Data, out var placed) &&
+              placed.TerrainI == 4 && placed.TerrainJ == 8 && placed.BuildingStage == 3 &&
+              placed.Flags == CoopProtocol.BuildingFlagWip, "tile correction retains stage and construction status");
+
+        var upgrade = new BuildingDefinition { ID = 6 };
+        Check(!GameSyncService.Upgrade(building, upgrade) && building.actionBuildingDef == null,
+              "failed upgrade restores the previous action target");
+        building.Success = true;
+        Check(GameSyncService.Upgrade(building, upgrade) && building.actionBuildingDef == upgrade &&
+              building.definition.ID == 5, "upgrade schedules an action on the existing building");
+        GameSyncService.Remove(tile);
+        Check(!tile.HasBuilding() && Game.I.BuildingPlacementHandler.planningTerrain == unrelated,
+              "demolition clears tile occupancy without cancelling an unrelated preview");
+        world.Reject(2, tile);
+        Check(host.Sent(BuildingRemoved) == 1, "empty host tile corrects guest occupancy");
+
+        world.Buildings = new[] { placed };
+        world.Tick();
+        var fingerprint = host.steam.Sent.Last();
+        Check(fingerprint.Type == BuildingFingerprint && fingerprint.Data.Length == 4,
+              "normal checks exchange a small fingerprint");
+        world.Repair(2);
+        Check(host.steam.Sent.Last().Target == 2 && host.Sent(WorldBuildingsSnapshot) == 1 &&
+              host.Sent(TerrainSnapshot) == 1, "recovery sends an authoritative map to one guest");
+        var guest = new Program(false);
+        Game.Ready = true;
+        var client = new GameSyncService(guest.session);
+        client.Compare(fingerprint.Data);
+        client.Tick();
+        Check(guest.Sent(WorldStateRequest) == 0, "first disagreement is tolerated");
+        Time.unscaledTime += 6;
+        client.Compare(fingerprint.Data);
+        client.Tick();
+        Check(guest.Sent(WorldStateRequest) == 1 && guest.steam.Sent.Last().Target == 1,
+              "persistent missing building requests repair automatically");
+        client.Buildings = world.Buildings;
+        for (int i = 0; i < 4; i++)
+        {
+            Time.unscaledTime += 6;
+            client.Compare(fingerprint.Data);
+            client.Tick();
+        }
+        Check(guest.Sent(WorldStateRequest) == 1, "healthy map stops repair traffic");
+    }
+
     static void Main()
     {
         new Program(true).HostDialogue();
@@ -319,6 +443,8 @@ class Program
         new Program(false).Save(true);
         new Program(false).Save(false, truncated: true);
         new Program(false).Save(false, timeout: true);
+        MapChecks();
+        MapIntegration();
         LocalReconnect();
         Console.WriteLine($"{passed} checks passed");
     }

@@ -14,6 +14,9 @@ namespace DotAgeCoop.Sync
         private readonly MelonLogger.Instance _log;
         private readonly Dictionary<ulong, string> _readyPeers = new Dictionary<ulong, string>();
 
+        private readonly Dictionary<ulong, float> _differentSince = new Dictionary<ulong, float>();
+        private readonly Dictionary<ulong, float> _absentSince = new Dictionary<ulong, float>();
+        private float _nextPresenceCheck;
         private string _activeStepId = string.Empty;
         private string _hostStepId = string.Empty;
         private string _localOpenedStepId = string.Empty;
@@ -102,6 +105,8 @@ namespace DotAgeCoop.Sync
         private void OnPeerLeft(ulong id)
         {
             _readyPeers.Remove(id);
+            _differentSince.Remove(id);
+            _absentSince.Remove(id);
             if (!_session.HasCoopPartner)
                 ClearWaitingGate("partner-left");
             else if (_session.IsHost && _localReady)
@@ -128,38 +133,19 @@ namespace DotAgeCoop.Sync
             _pendingAdvanceStepId = string.Empty;
             _pendingAdvanceUntil = 0f;
             _readyPeers.Clear();
+            _differentSince.Clear();
+            _absentSince.Clear();
+            _nextPresenceCheck = 0f;
             if (!string.IsNullOrEmpty(reason))
                 _log.Msg("[Dialogue] Cleared waiting gate (" + reason + ")");
         }
 
         public void ForceAbortWait(string reason)
         {
-            if (_session.IsHost)
+            if (_session.IsHost || !_localReady || _pendingAdvanceStepId.Length != 0)
                 return;
-
-            string stepId = !string.IsNullOrEmpty(_activeStepId)
-                ? _activeStepId
-                : _localOpenedStepId;
-
-            ClearWaitingGate(null);
-            _log.Warning("[Dialogue] Force abort wait (" +
-                         (string.IsNullOrEmpty(reason) ? "?" : reason) + ")");
-
-            try
-            {
-                _allowNextComplete = true;
-                _advancing = true;
-                TryForceCompleteNow(stepId);
-            }
-            catch (Exception ex)
-            {
-                _log.Warning("[Dialogue] Force abort complete failed: " + ex.Message);
-            }
-            finally
-            {
-                _allowNextComplete = false;
-                _advancing = false;
-            }
+            _log.Msg("[Dialogue] Host ahead, finishing submitted click (" + reason + ")");
+            ApplyAdvance(_activeStepId);
         }
 
         internal static TutorialInstance VisibleDialogue()
@@ -168,43 +154,102 @@ namespace DotAgeCoop.Sync
             return tc != null && tc.IsCurrentlyShowing() ? tc.CurrentTutorialInstance : null;
         }
 
-        // Use the same Complete path as the advance button, including text reveal,
-        // special focus checks and Harmony's ordinary co-op readiness vote.
-        public void ClickVisibleDialogue()
+        private bool CanCheckPresence()
         {
-            if (!_session.Active || !_session.HasCoopPartner || _advancing ||
-                HardSyncService.BlocksPlayInput)
-                return;
-            var current = VisibleDialogue();
-            if (current != null && current.RequiresClickToAdvance && current.completionFunction == null)
-                current.Complete(forceCompletion: false);
+            return Game.I != null && !Game.I.IsCurrentlyLoading && !Game.I.IsGeneratingGame &&
+                   !HardSyncService.BlocksPlayInput && !GameBootstrapService.BlocksPlayInput &&
+                   ModMain.Instance?.Bootstrap?.IsPeerLoadWaitActive != true;
         }
 
-        // A host can release only clicks already made. Never send a blanket advance:
-        // the original client completes whichever prompt is visible when it arrives.
-        public void ReleaseWaitingClicks()
+        // A slow reader never votes by timeout. A patched guest explicitly reports
+        // whether it sees the host's step. Silence from older builds isn't consent.
+        private void CheckAsymmetricSteps()
         {
-            if (!_session.Active || !_session.IsHost || !_session.HasCoopPartner ||
-                HardSyncService.BlocksPlayInput || _advancing)
+            if (!_session.IsHost || (_readyPeers.Count == 0 && !_localReady))
                 return;
-
-            ulong self = _session.SelfId;
+            float now = Time.unscaledTime;
+            if (!CanCheckPresence())
+            {
+                _differentSince.Clear();
+                _absentSince.Clear();
+                return;
+            }
+            if (now < _nextPresenceCheck)
+                return;
+            _nextPresenceCheck = now + 1f;
+            string visible = SafeStepId(VisibleDialogue());
             foreach (var vote in new Dictionary<ulong, string>(_readyPeers))
             {
-                if (vote.Key == self)
+                if (vote.Key == _session.SelfId)
                     continue;
-                _readyPeers.Remove(vote.Key);
-                _session.SendTo(new CSteamID(vote.Key), CoopMessageType.DialogueAdvance,
-                    CoopProtocol.StringPayload(vote.Value));
-                _log.Msg("[Dialogue] Host released peer click for " + vote.Value);
+                if (vote.Value == visible)
+                {
+                    _differentSince.Remove(vote.Key);
+                    continue;
+                }
+
+                // This peer actually clicked. If our game never opens that step,
+                // acknowledge only their vote, never a different step on our side.
+                if (!_differentSince.TryGetValue(vote.Key, out float first))
+                    _differentSince[vote.Key] = now;
+                else if (now - first >= 5f)
+                {
+                    _readyPeers.Remove(vote.Key);
+                    _differentSince.Remove(vote.Key);
+                    _session.SendTo(new CSteamID(vote.Key), CoopMessageType.DialogueAdvance,
+                        CoopProtocol.StringPayload(vote.Value));
+                    _log.Msg("[Dialogue] Acknowledged guest-only step " + vote.Value);
+                }
             }
 
-            _readyCount = CountVotes(_activeStepId);
-            if (_localReady && _activeStepId == SafeStepId(VisibleDialogue()))
+            if (_localReady && _activeStepId == visible)
+                _session.Broadcast(CoopMessageType.DialoguePresence, CoopProtocol.StringPayload(visible));
+        }
+
+        private void HandlePresence(CSteamID remote, byte[] payload)
+        {
+            if (!_session.IsHost)
             {
-                _log.Msg("[Dialogue] Host released local click for " + _activeStepId);
-                ApplyAdvance(_activeStepId);
+                string step = CoopProtocol.ReadString(payload);
+                if (string.IsNullOrEmpty(step))
+                    return;
+                bool present = !CanCheckPresence() || step == SafeStepId(VisibleDialogue()) ||
+                               (_localReady && step == _activeStepId);
+                if (!present && _hostStepId == step)
+                    _hostStepId = string.Empty;
+                _session.SendToHost(CoopMessageType.DialoguePresence,
+                    CoopProtocol.PackDialogueReadyStatus(step, present ? 1 : 0, 1));
+                return;
             }
+
+            if (!_localReady || !CoopProtocol.TryReadDialogueReadyStatus(payload, out var reply) ||
+                reply.StepId != _activeStepId)
+                return;
+
+            ulong id = remote.m_SteamID;
+            if (reply.ReadyCount != 0 || !CanCheckPresence())
+            {
+                _absentSince.Remove(id);
+                return;
+            }
+
+            float now = Time.unscaledTime;
+            if (!_absentSince.TryGetValue(id, out float first))
+            {
+                _absentSince[id] = now;
+                return;
+            }
+            if (now - first < 5f || _activeStepId != SafeStepId(VisibleDialogue()))
+                return;
+
+            // Do not send an advance to a player without the prompt.
+            int absent = 0;
+            foreach (var peer in _absentSince)
+                if (now - peer.Value >= 5f &&
+                    (!_readyPeers.TryGetValue(peer.Key, out var step) || step != _activeStepId))
+                    absent++;
+            if (CountVotes(_activeStepId) + absent >= _session.CoopMemberCount)
+                HostAdvance(_activeStepId);
         }
 
         public void Tick()
@@ -217,15 +262,9 @@ namespace DotAgeCoop.Sync
                 return;
             }
 
-            if (!_session.IsHost &&
-                ModMain.Instance != null && ModMain.Instance.TurnSync != null &&
-                ModMain.Instance.TurnSync.ShouldAbortPassTurnWaits &&
-                (ShowWaitingPrompt ||
-                 (Game.I != null && Game.I.tutorialController != null &&
-                  Game.I.tutorialController.IsCurrentlyShowing())))
-            {
+            if (!_session.IsHost && _localReady &&
+                ModMain.Instance?.TurnSync?.ShouldAbortPassTurnWaits == true)
                 ForceAbortWait("tick-host-ahead");
-            }
 
             if (!_session.IsHost && HostIsAheadOfLocalOpen())
             {
@@ -240,15 +279,17 @@ namespace DotAgeCoop.Sync
 
             if (_pendingAdvanceStepId.Length != 0)
             {
-                if (Time.unscaledTime >= _pendingAdvanceUntil)
+                if (_pendingAdvanceStepId == SafeStepId(VisibleDialogue()))
+                    ApplyAdvance(_pendingAdvanceStepId);
+                else if (Time.unscaledTime >= _pendingAdvanceUntil)
                 {
                     _log.Warning("[Dialogue] Retry expired: " + _pendingAdvanceStepId);
                     ClearWaitingGate(null);
                 }
-                else if (_pendingAdvanceStepId == SafeStepId(VisibleDialogue()))
-                    ApplyAdvance(_pendingAdvanceStepId);
                 return;
             }
+
+            CheckAsymmetricSteps();
 
             if (!_session.IsHost && _localReady && !_advancing &&
                 _neededCount > 1 &&
@@ -424,6 +465,7 @@ namespace DotAgeCoop.Sync
 
             _activeStepId = stepId;
             _localOpenedStepId = stepId;
+            _absentSince.Clear();
             _localReady = true;
             _neededCount = Math.Max(1, _session.CoopMemberCount);
             _readyCount = Math.Max(_readyCount, 1);
@@ -446,6 +488,10 @@ namespace DotAgeCoop.Sync
 
             switch (type)
             {
+                case CoopMessageType.DialoguePresence:
+                    HandlePresence(remote, payload);
+                    break;
+
                 case CoopMessageType.DialogueReady:
                     if (!_session.Active || !_session.IsHost)
                         return;
@@ -506,11 +552,18 @@ namespace DotAgeCoop.Sync
             if (_pendingAdvanceStepId == stepId || peerId == 0 || string.IsNullOrEmpty(stepId))
                 return;
 
+            if (!_readyPeers.TryGetValue(peerId, out var previous) || previous != stepId)
+                _differentSince.Remove(peerId);
             _readyPeers[peerId] = stepId;
+            if (stepId == _activeStepId)
+                _absentSince.Remove(peerId);
             if (peerId == _session.SelfId)
                 _hostStepId = stepId;
             if (_hostStepId != stepId)
+            {
+                _readyCount = CountVotes(_hostStepId);
                 return;
+            }
 
             int needed = Math.Max(1, _session.CoopMemberCount);
             int ready = CountVotes(stepId);
@@ -532,11 +585,20 @@ namespace DotAgeCoop.Sync
         private void HostAdvance(string stepId)
         {
             _log.Msg("[Dialogue] All ready — advance " + stepId);
-            // Consume exactly this step's votes before Complete can show the next box.
+            // Consume votes before completion can synchronously open another box.
+            // In asymmetric scenes unmodified clients would apply a broadcast to
+            // whatever unrelated text they happen to have open.
+            byte[] advance = CoopProtocol.StringPayload(stepId);
             foreach (var vote in new Dictionary<ulong, string>(_readyPeers))
-                if (vote.Value == stepId)
-                    _readyPeers.Remove(vote.Key);
-            _session.Broadcast(CoopMessageType.DialogueAdvance, CoopProtocol.StringPayload(stepId));
+            {
+                if (vote.Value != stepId)
+                    continue;
+                _readyPeers.Remove(vote.Key);
+                _differentSince.Remove(vote.Key);
+                if (vote.Key != _session.SelfId)
+                    _session.SendTo(new CSteamID(vote.Key), CoopMessageType.DialogueAdvance, advance);
+            }
+            _absentSince.Clear();
             ApplyAdvance(stepId);
         }
 
@@ -632,8 +694,6 @@ namespace DotAgeCoop.Sync
             GUI.color = Color.white;
 
             string text = "Dialogue: ready… (" + _readyCount + "/" + _neededCount + ")";
-            if (_session.IsHost)
-                text += "   F9: release waiting clicks";
             GUIStyle style = new GUIStyle(GUI.skin.label);
             style.alignment = TextAnchor.MiddleCenter;
             style.fontSize = 18;

@@ -249,6 +249,8 @@ namespace DotAgeCoop.Sync
                         continue;
                     }
 
+                    if (!ApplyActionTarget(building, data))
+                        continue;
                     WorkAction action = (WorkAction)data.WorkAction;
                     if (action == WorkAction.NONE)
                         action = WorkAction.Use;
@@ -1613,6 +1615,14 @@ namespace DotAgeCoop.Sync
                     return;
                 }
 
+                if (data.ActionBuildingDefId != 0 && !rollback)
+                {
+                    // An upgrade preview hides the real target under a temporary building.
+                    var handler = Game.I?.BuildingPlacementHandler;
+                    var cell = handler?.planningTerrain?.cell;
+                    if (cell != null && cell.i == data.TerrainI && cell.j == data.TerrainJ)
+                        handler.HideAndDeselect(ignoreTutorial: true);
+                }
                 Building building;
                 if (!TryResolveBuilding(data, out building) || building == null)
                 {
@@ -1633,6 +1643,9 @@ namespace DotAgeCoop.Sync
                     _log.Warning("[PipOrder] Client missing building " + data.TerrainI + "," + data.TerrainJ + " — retry");
                     return;
                 }
+
+                if (!rollback && !ApplyActionTarget(building, data))
+                    return;
 
                 if (rollback)
                 {
@@ -1706,6 +1719,8 @@ namespace DotAgeCoop.Sync
                     return;
                 }
 
+                if (data.ActionBuildingDefId != 0)
+                    logic.SetTargets(building.terrain, building, null, building);
                 PipOrderForce.Begin(data.WorkerUids);
                 try
                 {
@@ -2452,6 +2467,8 @@ namespace DotAgeCoop.Sync
             data.TerrainI = building.terrain.cell.i;
             data.TerrainJ = building.terrain.cell.j;
             data.BuildingDefId = building.definition != null ? building.definition.ID : 0;
+            if ((action == WorkAction.Upgrade || action == WorkAction.Task) && building.actionBuildingDef != null)
+                data.ActionBuildingDefId = building.actionBuildingDef.ID;
             if (fromSideAction)
                 data.Flags |= PipOrderFlags.FromSideAction;
             if (rollback)
@@ -2478,6 +2495,22 @@ namespace DotAgeCoop.Sync
                     uids.Add(w.UID);
             }
             data.WorkerUids = uids.ToArray();
+        }
+
+        private static bool ApplyActionTarget(Building building, PipOrderPayload data)
+        {
+            if (data.ActionBuildingDefId == 0)
+                return true;
+            var action = (WorkAction)data.WorkAction;
+            if (action != WorkAction.Upgrade && action != WorkAction.Task)
+                return false;
+            if (building.definition == null || building.definition.ID != data.BuildingDefId)
+                return false;
+            var target = Game.I.buildingsHandler.GetDefinitionByID(data.ActionBuildingDefId);
+            if (target == null)
+                return false;
+            building.actionBuildingDef = target;
+            return true;
         }
 
         private static bool TryResolveBuilding(PipOrderPayload data, out Building building)

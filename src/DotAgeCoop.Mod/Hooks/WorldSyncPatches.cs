@@ -47,15 +47,16 @@ namespace DotAgeCoop.Hooks
     [HarmonyPatch(typeof(Building), "FinalDestroy")]
     public static class BuildingFinalDestroyPatches
     {
-        public static void Postfix(Building __instance, bool clearForReset)
+        public static void Prefix(Building __instance, bool wasHidden, bool clearForReset, out bool __state)
         {
-            ModMain mod = ModMain.Instance;
-            if (mod == null || mod.Session == null || !mod.Session.Active || !mod.Session.IsHost)
-                return;
-            if (mod.GameSync == null || mod.GameSync.ApplyingRemote)
-                return;
+            __state = __instance != null && BuildingSyncRules.IsRemoval(clearForReset, wasHidden,
+                __instance.IsState(BuildingState.Planning));
+        }
 
-            mod.GameSync.OnHostBuildingDestroyed(__instance, clearForReset);
+        public static void Postfix(Building __instance, bool __state)
+        {
+            if (__state)
+                ModMain.Instance?.GameSync?.OnHostBuildingDestroyed(__instance);
         }
     }
 

@@ -98,13 +98,15 @@ namespace UnityEngine
     {
         public GUIStyle(GUIStyle s) {}
         public TextAnchor alignment; public int fontSize; public FontStyle fontStyle;
+        public bool richText, wordWrap;
         public GUIStyle normal; public Color textColor;
         public Vector2 CalcSize(GUIContent c) => default;
     }
     public static class Mathf { public static float Max(float x, float y) => Math.Max(x,y); }
     public class GUI
     {
-        public static GUI skin; public GUIStyle label; public static Color color;
+        public static GUI skin; public GUIStyle label,box;
+        public static void Box(Rect r, string s, GUIStyle style) {} public static Color color;
         public static void DrawTexture(Rect r, Texture2D t) {}
         public static void Label(Rect r, string s, GUIStyle g) {}
     }
@@ -155,8 +157,9 @@ public class Game
     public static int CurrentDay = 5, CurrentTurn = 5;
     public Game EventsTreeMenu, GameCutscenesHandler, mapController, passTurnController,
         dayTimeAnimation, buildingActionMenu, SaveGameData, startGameController;
-    public bool isActiveAndEnabled, SkipCurrentCutscene, isNarrating, IsCurrentlyLoading,
+    public bool IsGeneratingGame, isActiveAndEnabled, SkipCurrentCutscene, isNarrating, IsCurrentlyLoading,
         hasPlacedFirst, isPerformingFirstPlacement;
+    public BuildingPlacementHandler BuildingPlacementHandler = new();
     public UnityEngine.GameObject nextDayButton;
     public TutorialController tutorialController = new();
     public JSONSaveSystem saveSystemGame = new();
@@ -185,6 +188,7 @@ namespace DotAgeCoop.Sync
     public class GameBootstrapService
     {
         public static bool BlocksPlayInput;
+        public static bool ClientShouldIgnoreRemoteGameplaySync() => false;
         public static void ApplyHostConfigPublic(GameBootstrapPayload data) {}
     }
 }
