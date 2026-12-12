@@ -233,6 +233,118 @@ class Program
               "late roster and status cannot re-open a finished turn");
     }
 
+    // Model the game's order: unlock mechanics, show a profile-specific
+    // walkthrough, wait for its controller to close, then finish PassTurnCO.
+    IEnumerator DailyTutorial(string key, Action grant, Action finish)
+    {
+        var controller = game.tutorialController;
+        grant();
+        var intro = new TutorialInstance { key = key };
+        if (TutorialForceShowPatches.Prefix(controller, intro))
+            controller.CurrentTutorialInstance = intro;
+        TutorialForceShowPatches.Postfix(intro);
+        while (controller.IsEnabled())
+            yield return null;
+        finish();
+    }
+
+    void TutorialAtMidpoint(string key)
+    {
+        Game.CurrentDay = Game.CurrentTurn = 2;
+        var controller = game.tutorialController;
+        var intro = new TutorialInstance { key = key };
+        DotAgeCoop.ModMain.Instance = new() { TurnSync = turn, DialogueSync = dialogue };
+        try
+        {
+            Check(TutorialForceShowPatches.Prefix(controller, intro), key + " allowed outside transition");
+            int grants = 0, finishes = 0;
+            IEnumerator wrapper = null;
+            game.NextDay = () => wrapper = turn.WrapPassTurnCoroutine(
+                DailyTutorial(key, () => grants++, () => finishes++));
+            if (steam.IsHost)
+            {
+                turn.ShouldAllowGoToNextDay();
+                Receive(PassTurnRequest, "turn_2_2");
+            }
+            else
+                Receive(PassTurnStarted, "turn_2_2");
+            Game.CurrentDay = Game.CurrentTurn = 3;
+            turn.OnLocalPassTurnMidpoint();
+            Check(turn.BlocksWorldInteraction && wrapper.MoveNext() && wrapper.Current is IEnumerator &&
+                  grants == 1 && finishes == 1 && !controller.IsEnabled(),
+                  key + " grants unlocks without a circular wait");
+            var wait = (IEnumerator)wrapper.Current;
+            turn.Tick(); // Unity can resume the nested coroutine on a later frame.
+            Check(turn.BlocksWorldInteraction, "transition remains locked between coroutine frames");
+            Check(wait.MoveNext() && turn.BlocksWorldInteraction && Sent(DialogueReady) == 0,
+                  key + " does not unlock early or cast a dialogue vote");
+            if (steam.IsHost)
+            {
+                Receive(PassTurnPeerDone, "morning_3");
+                Check(Sent(PassTurnMorningRoster) == 1, "host sends the real worker roster");
+                Receive(PassTurnRosterAck, "morning_3");
+            }
+            else
+            {
+                Check(Sent(PassTurnPeerDone) == 1, "guest confirms morning after tutorial");
+                Receive(PassTurnMorningRoster, CoopProtocol.PackMorningRoster("morning_3", Array.Empty<PipOrderPayload>()));
+                Check(Sent(PassTurnRosterAck) == 1, "guest acknowledges the roster");
+                Receive(PassTurnMorningAllReady, "morning_3");
+            }
+            Check(!wait.MoveNext() && !turn.BlocksWorldInteraction && !turn.BlocksContextActions &&
+                  TutorialForceShowPatches.Prefix(controller, intro), key + " releases workers after handshake");
+        }
+        finally { DotAgeCoop.ModMain.Instance = null; }
+    }
+
+    void BlockedTaskRecovery()
+    {
+        var controller = game.tutorialController;
+        var task = new TutorialInstance { key = "tutorial_research_bar",
+            tutorialTrigger = TutorialTrigger.ResearchTree_Open, completionFunction = () => false };
+        controller.CurrentTutorialInstance = task;
+        turn.Tick();
+        Check(controller.IsEnabled(), "research tutorial retained during ordinary play");
+        var wrapper = turn.WrapPassTurnCoroutine(null);
+        turn.OnLocalPassTurnMidpoint();
+        controller.IsPaused = true;
+        turn.Tick();
+        Check(controller.IsEnabled(), "paused tutorial waits until resumed");
+        controller.IsPaused = false;
+        turn.Tick();
+        Check(!controller.IsEnabled() && controller.SectionsClosed == 1 && task.clicked == 0 &&
+              OConfig.Instance.showTutorial && turn.BlocksWorldInteraction,
+              "visible Research button task closes locally and preserves tutorial preference");
+        controller.CurrentTutorialInstance = task;
+        task.key = "cutscene_research";
+        turn.Tick();
+        Check(controller.IsEnabled(), "shared cutscene survives the same trigger");
+        task.key = "tutorial_other";
+        foreach (var trigger in new[] { TutorialTrigger.None, TutorialTrigger.Event_Acknowledged,
+                     TutorialTrigger.Agepedia_Open, TutorialTrigger.Play_Time })
+        {
+            task.tutorialTrigger = trigger;
+            turn.Tick();
+            Check(controller.IsEnabled(), trigger + " is not a blocked world action");
+        }
+        controller.CurrentTutorialInstance = null;
+        foreach (var trigger in new[] { TutorialTrigger.ResearchTree_Choose, TutorialTrigger.ResearchTree_Roll,
+                     TutorialTrigger.ResearchTree_SelectTab, TutorialTrigger.Building_Placed,
+                     TutorialTrigger.Building_OpenSideMenu, TutorialTrigger.Building_Activation,
+                     TutorialTrigger.Pips_Free2, TutorialTrigger.Building_GrowthAction, TutorialTrigger.Turn_Passing })
+        {
+            task.tutorialTrigger = trigger;
+            Check(!turn.ShouldStartTutorial(controller, task), trigger + " cannot block morning readiness");
+        }
+        TutorialController.CONTEXTUAL_TUTORIAL_IN_GAME = false;
+        try { Check(turn.ShouldStartTutorial(controller, task), "dedicated tutorial remains enabled"); }
+        finally { TutorialController.CONTEXTUAL_TUTORIAL_IN_GAME = true; }
+        Check(wrapper.MoveNext() && ((IEnumerator)wrapper.Current).MoveNext() && Sent(PassTurnPeerDone) == 1,
+              "recovered guest joins the normal morning handshake");
+        steam.Members.Remove(2);
+        Check(turn.ShouldStartTutorial(controller, task), "single-player tutorials are unchanged");
+    }
+
     void Save(bool fallback, bool truncated = false, bool timeout = false, bool abandoned = false)
     {
         var dir = Directory.CreateTempSubdirectory();
@@ -438,6 +550,10 @@ class Program
         new Program(true).Turns(false);
         new Program(true).Turns(true);
         new Program(false).GuestMorning();
+        new Program(false).TutorialAtMidpoint("tutorial_research_building");
+        new Program(true).TutorialAtMidpoint("tutorial_build_type");
+        new Program(false).TutorialAtMidpoint("tutorial_growth_intro1");
+        new Program(false).BlockedTaskRecovery();
         new Program(false).Save(false, abandoned: true);
         new Program(false).Save(false);
         new Program(false).Save(true);

@@ -39,6 +39,7 @@ namespace DotAgeCoop.Sync
         private bool _allowExecute;
         private bool _executing;
         private bool _passTurnObserved;
+        private float _tutorialRetryAt;
         private int _gateGeneration;
 
         private bool _passTurnPastMidpoint;
@@ -353,8 +354,108 @@ namespace DotAgeCoop.Sync
                 HostExecute(_turnId);
         }
 
+        // After CompletePassTurn the game runs DailyContextualTutorialFlow
+        // before our morning handshake. Its ForceShow calls wait for IsEnabled
+        // to clear, but player actions are gated until that handshake finishes.
+        private bool InLockedTurn()
+        {
+            return _session.Active && _session.HasCoopPartner &&
+                   (_blockWorldUntilMorningReady || _executing || _passTurnObserved) &&
+                   TutorialController.CONTEXTUAL_TUTORIAL_IN_GAME;
+        }
+
+        private static bool IsBlockedTask(TutorialTrigger trigger)
+        {
+            switch (trigger)
+            {
+                case TutorialTrigger.ResearchTree_Open:
+                case TutorialTrigger.ResearchTree_Choose:
+                case TutorialTrigger.ResearchTree_Roll:
+                case TutorialTrigger.ResearchTree_SelectTab:
+                case TutorialTrigger.Building_Activation:
+                case TutorialTrigger.Building_Deactivation:
+                case TutorialTrigger.Building_GrowthAction:
+                case TutorialTrigger.Building_SpecialEffectRemoval:
+                case TutorialTrigger.Building_OpenSideMenu:
+                case TutorialTrigger.Building_Type_Chosen_Research:
+                case TutorialTrigger.Building_Subtype_Chosen_Research:
+                case TutorialTrigger.Building_Chosen_Science:
+                case TutorialTrigger.Building_Placed:
+                case TutorialTrigger.Terrain_Select:
+                case TutorialTrigger.Pips_Free2:
+                case TutorialTrigger.Turn_Passing:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        internal bool ShouldStartTutorial(TutorialController controller, TutorialInstance instance)
+        {
+            if (instance == null || controller == null || !InLockedTurn() || controller.IsEnabled())
+                return true;
+
+            // These sections start with text and only later require an action.
+            // Suppress the presentation only. The caller still grants mechanics
+            // and hints, and records section completion through the normal path.
+            string key = string.IsNullOrEmpty(instance.key) ? instance.name : instance.key;
+            if (string.IsNullOrEmpty(key) || !key.StartsWith("tutorial_", StringComparison.Ordinal))
+                return true;
+            if (key != "tutorial_research_building" && key != "tutorial_build_type" &&
+                key != "tutorial_growth_intro1" && !IsBlockedTask(instance.tutorialTrigger))
+                return true;
+
+            _log.Msg("[Turn] Bypassed interactive morning tutorial " + key);
+            return false;
+        }
+
+        private void CheckBlockedTutorial()
+        {
+            if (!InLockedTurn() || Game.I == null || Game.I.IsCurrentlyLoading || Game.I.IsGeneratingGame ||
+                Time.unscaledTime < _tutorialRetryAt)
+                return;
+            var controller = Game.I.tutorialController;
+            if (controller == null || !controller.IsEnabled() || !controller.IsCurrentlyShowing() ||
+                controller.IsPaused)
+                return;
+
+            // Show() can also be reached directly from the previous step.
+            // Wait for ShowCO to install the action condition before clearing it.
+            var current = controller.CurrentTutorialInstance;
+            if (current == null || !current.enabled || current.completionFunction == null ||
+                !IsBlockedTask(current.tutorialTrigger))
+                return;
+            string key = string.IsNullOrEmpty(current.key) ? current.name : current.key;
+            if (string.IsNullOrEmpty(key) || !key.StartsWith("tutorial_", StringComparison.Ordinal))
+                return;
+
+            // Complete() alone could open another step whose target is inside
+            // the blocked menu. End only this section, retaining the user's
+            // tutorial preference. Never call the global ActionSkipTutorial.
+            var options = OConfig.Instance;
+            if (options == null)
+                return;
+            bool showTutorial = options.showTutorial;
+            try
+            {
+                _log.Msg("[Turn] Closing blocked tutorial section " + key + " (" + current.tutorialTrigger + ")");
+                controller.SkipTutorial(endSection: true);
+            }
+            catch (Exception ex)
+            {
+                // Let the rest of the network tick run if the UI is being rebuilt.
+                _tutorialRetryAt = Time.unscaledTime + 1f;
+                _log.Warning("[Turn] Could not close tutorial " + key + ": " + ex.Message);
+            }
+            finally
+            {
+                options.showTutorial = showTutorial;
+            }
+        }
+
         public void Tick()
         {
+            CheckBlockedTutorial();
             BlocksPlayInput = HardBlockGameMouse;
             TryClearStaleMorningLock();
             RefreshPassTurnButtonInteractable();
@@ -541,6 +642,7 @@ namespace DotAgeCoop.Sync
         public void ClearWaitingGate(string reason)
         {
             _gateGeneration++;
+            _tutorialRetryAt = 0f;
             _passTurnObserved = false;
             ResetGate();
             ResetMorningGate();
@@ -759,7 +861,6 @@ namespace DotAgeCoop.Sync
             if (generation != _gateGeneration || !_session.Active || !_session.HasCoopPartner)
                 yield break;
 
-            _passTurnObserved = false;
             yield return WaitForMorningPeersCO(generation);
         }
 
@@ -767,6 +868,10 @@ namespace DotAgeCoop.Sync
         {
             if (generation != _gateGeneration || !_session.Active || !_session.HasCoopPartner)
                 yield break;
+            // Stay observed until this iterator actually starts. Otherwise a
+            // Tick between the two iterators can clear the lock as stale and
+            // skip sending PeerDone, stranding the other player at 1/2.
+            _passTurnObserved = false;
             string morningId = "morning_" + SafeCurrentDay();
 
             if (_morningUnlocked)
@@ -1623,7 +1728,9 @@ namespace DotAgeCoop.Sync
                 else if (phase == TurnPhase.MorningLocal)
                     text = "Morning…";
                 else
-                    text = "Morning: " + ReadyCount + "/" + NeededCount;
+                    text = _localMorningDone
+                        ? "Waiting for players to finish the morning (" + ReadyCount + "/" + NeededCount + ")"
+                        : "Finishing morning events…";
                 style.alignment = TextAnchor.MiddleRight;
                 style.fontSize = 16;
                 float pad = 12f;

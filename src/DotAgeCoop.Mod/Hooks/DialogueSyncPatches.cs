@@ -18,6 +18,11 @@ namespace DotAgeCoop.Hooks
     [HarmonyPatch(typeof(TutorialController), "ForceShow")]
     public static class TutorialForceShowPatches
     {
+        public static bool Prefix(TutorialController __instance, TutorialInstance ti)
+        {
+            return ModMain.Instance?.TurnSync?.ShouldStartTutorial(__instance, ti) ?? true;
+        }
+
         public static void Postfix(TutorialInstance ti)
         {
             ModMain mod = ModMain.Instance;

@@ -15,5 +15,6 @@ Back up the run first. Try a fresh run on two devices and keep the log from each
 5. In a disposable session, delay a guest's load until after construction begins. Wait through two map checks in ordinary daytime play and compare the tile and construction progress.
 6. Finish a day with a long event. Confirm both players reach the same day and see the same resources. Try disconnecting during a wait on a disposable run.
 7. Rejoin in a fresh lobby and load a backed-up save. Verify that the guest's own normal save remains available. Repeat with an original 0.1.179 guest for compatibility.
+8. With both players on Auto Sync 2 and a fresh guest profile, finish the day that unlocks Research. Confirm both reach the map, can open Research, and can assign workers after the morning handshake. Repeat for Building and Growth. The daily flow can record those walkthroughs as completed. The global tutorial preference should remain unchanged.
 
 For an isolated Windows mod build, set `DOTAGE_DIR` and override `-p:ModsDir=...` with an absolute staging directory. By default the mod project copies the output into the game installation.

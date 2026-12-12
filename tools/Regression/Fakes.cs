@@ -122,9 +122,24 @@ public class FocusGroupStatics
     public static FocusGroupStatics CurrentlyFocused;
     public bool IgnoreSpecialFocus;
 }
+public enum TutorialTrigger
+{
+    None, Building_Activation, Building_Deactivation, Building_GrowthAction,
+    Building_SpecialEffectRemoval, Building_OpenSideMenu, Building_Type_Chosen_Research,
+    Building_Subtype_Chosen_Research, Building_Chosen_Science, Building_Placed,
+    ResearchTree_Open, ResearchTree_Choose, ResearchTree_Roll, ResearchTree_SelectTab,
+    Terrain_Select, Pips_Free2, Turn_Passing, Event_Acknowledged, Play_Time, Agepedia_Open
+}
+public class OConfig
+{
+    public static OConfig Instance = new();
+    public bool showTutorial = true;
+}
 public class TutorialInstance
 {
     public string key,name;
+    public TutorialTrigger tutorialTrigger;
+    public bool enabled = true;
     public int clicked;
     public bool RequiresClickToAdvance = true;
     public Func<bool> completionFunction;
@@ -138,10 +153,20 @@ public class TutorialMessage
 }
 public class TutorialController
 {
+    public static bool CONTEXTUAL_TUTORIAL_IN_GAME = true;
+    public bool IsPaused;
+    public int SectionsClosed;
     public TutorialInstance CurrentTutorialInstance;
     public TutorialMessage message;
-    public bool IsEnabled() => true;
+    public bool IsEnabled() => CurrentTutorialInstance != null;
     public bool IsCurrentlyShowing() => CurrentTutorialInstance != null;
+    public void SkipTutorial(bool endSection)
+    {
+        if (!endSection) throw new Exception("Expected section-only skip");
+        SectionsClosed++;
+        OConfig.Instance.showTutorial = false;
+        CurrentTutorialInstance = null;
+    }
 }
 public class JSONSaveSystem
 {
