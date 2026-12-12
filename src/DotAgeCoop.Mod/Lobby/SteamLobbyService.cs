@@ -8,7 +8,7 @@ using UnityEngine;
 namespace DotAgeCoop.Lobby
 {
 
-    public sealed class SteamLobbyService
+    public sealed partial class SteamLobbyService
     {
         public const uint DefaultAppId = 480;
 
@@ -93,6 +93,7 @@ namespace DotAgeCoop.Lobby
             try
             {
                 SteamAPI.RunCallbacks();
+                TickFriends();
             }
             catch (Exception ex)
             {
@@ -120,18 +121,14 @@ namespace DotAgeCoop.Lobby
             _steamReady = false;
         }
 
-        public void CreateLobby(int maxMembers)
+        public void CreateLobby(int maxMembers, bool byCode = false)
         {
-            if (!_steamReady)
-            {
-                _status = "Steam not ready";
-                return;
-            }
-
+            if (!CanStart()) return;
             _status = "Creating lobby...";
-            _isHost = true;
-
-            SteamMatchmaking.CreateLobby(ELobbyType.k_ELobbyTypeInvisible, maxMembers);
+            _creating = true;
+            _deadline = Time.unscaledTime + 20f;
+            SteamMatchmaking.CreateLobby(byCode ? ELobbyType.k_ELobbyTypeInvisible :
+                ELobbyType.k_ELobbyTypeFriendsOnly, maxMembers);
         }
 
         public void CreateLobby()
@@ -141,30 +138,29 @@ namespace DotAgeCoop.Lobby
 
         public void JoinLobby(string code)
         {
-            if (!_steamReady)
-            {
-                _status = "Steam not ready";
-                return;
-            }
+            if (!CanStart()) return;
 
             if (code == null)
                 code = string.Empty;
             code = code.Trim();
 
             ulong id;
-            if (!ulong.TryParse(code, out id) || id == 0)
+            if (!ulong.TryParse(code, out id) || !new CSteamID(id).IsLobby())
             {
                 _status = "Invalid lobby code";
                 return;
             }
 
             _isHost = false;
-            _status = "Joining " + code + "...";
-            SteamMatchmaking.JoinLobby(new CSteamID(id));
+            _status = "Joining Steam lobby...";
+            _joining = new CSteamID(id);
+            _deadline = Time.unscaledTime + 20f;
+            SteamMatchmaking.JoinLobby(_joining);
         }
 
         public void LeaveLobby()
         {
+            ResetPending();
             if (_lobbyId.IsValid())
             {
                 SteamMatchmaking.LeaveLobby(_lobbyId);
@@ -286,10 +282,18 @@ namespace DotAgeCoop.Lobby
             _lobbyChatUpdate = Callback<LobbyChatUpdate_t>.Create(OnLobbyChatUpdate);
             _lobbyJoinRequested = Callback<GameLobbyJoinRequested_t>.Create(OnLobbyJoinRequested);
             _p2pRequest = Callback<P2PSessionRequest_t>.Create(OnP2PSessionRequest);
+            CheckLaunchInvite();
         }
 
         private void OnLobbyCreated(LobbyCreated_t ev)
         {
+            if (!_creating)
+            {
+                if (ev.m_eResult == EResult.k_EResultOK && ev.m_ulSteamIDLobby != _lobbyId.m_SteamID)
+                    SteamMatchmaking.LeaveLobby(new CSteamID(ev.m_ulSteamIDLobby));
+                return;
+            }
+            ResetPending();
             if (ev.m_eResult != EResult.k_EResultOK)
             {
                 _status = "Create lobby failed: " + ev.m_eResult;
@@ -301,9 +305,10 @@ namespace DotAgeCoop.Lobby
             }
 
             _lobbyId = new CSteamID(ev.m_ulSteamIDLobby);
+            _isHost = true;
             SteamMatchmaking.SetLobbyData(_lobbyId, "name", "DotAgeCoop");
-            SteamMatchmaking.SetLobbyData(_lobbyId, "ver", "0.1.1");
-            _status = "Host lobby " + LobbyCode;
+            SteamMatchmaking.SetLobbyData(_lobbyId, "ver", "0.1.179");
+            _status = "Lobby ready. Invite a friend to play.";
             _log.Msg(_status);
             if (LobbyChanged != null)
                 LobbyChanged();
@@ -311,9 +316,20 @@ namespace DotAgeCoop.Lobby
 
         private void OnLobbyEnter(LobbyEnter_t ev)
         {
+            // Creation also raises LobbyEnter. Only LobbyCreated owns that path.
+            if (_creating || (IsInLobby && ev.m_ulSteamIDLobby == _lobbyId.m_SteamID)) return;
+            if (!_joining.IsValid() || _joining.m_SteamID != ev.m_ulSteamIDLobby)
+            {
+                if (ev.m_EChatRoomEnterResponse == (uint)EChatRoomEnterResponse.k_EChatRoomEnterResponseSuccess)
+                    SteamMatchmaking.LeaveLobby(new CSteamID(ev.m_ulSteamIDLobby));
+                return;
+            }
+            ResetPending();
             if (ev.m_EChatRoomEnterResponse != (uint)EChatRoomEnterResponse.k_EChatRoomEnterResponseSuccess)
             {
-                _status = "Join failed: " + ev.m_EChatRoomEnterResponse;
+                _status = ev.m_EChatRoomEnterResponse == (uint)EChatRoomEnterResponse.k_EChatRoomEnterResponseFull
+                    ? "Lobby full. Ask the host for a free spot."
+                    : "Can't join. Check the invite and Steam App ID.";
                 _log.Warning(_status);
                 if (LobbyChanged != null)
                     LobbyChanged();
@@ -323,7 +339,7 @@ namespace DotAgeCoop.Lobby
             _lobbyId = new CSteamID(ev.m_ulSteamIDLobby);
             CSteamID owner = GetLobbyOwner();
             _isHost = owner == SteamUser.GetSteamID();
-            _status = (_isHost ? "Host" : "Client") + " in lobby " + LobbyCode;
+            _status = "Connected to the lobby.";
             _log.Msg(_status + " (" + GetMemberCount() + " members)");
             if (LobbyChanged != null)
                 LobbyChanged();
@@ -358,8 +374,7 @@ namespace DotAgeCoop.Lobby
 
         private void OnLobbyJoinRequested(GameLobbyJoinRequested_t ev)
         {
-            _isHost = false;
-            SteamMatchmaking.JoinLobby(ev.m_steamIDLobby);
+            CheckInvite(ev.m_steamIDLobby);
         }
 
         private void OnP2PSessionRequest(P2PSessionRequest_t ev)

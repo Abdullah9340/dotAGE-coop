@@ -21,7 +21,7 @@ Build, research, assign pips, survive disasters, and progress through the ages t
 
 | Area            | What syncs                                                          |
 | --------------- | ------------------------------------------------------------------- |
-| **Lobby**       | Steam lobbies by code, or local TCP for two copies on one PC        |
+| **Lobby**       | Steam friends, invites, lobby codes, or local TCP                   |
 | **World**       | Buildings, resources, food bans, terrain changes                    |
 | **Pips**        | Orders, appearance, morning rosters                                 |
 | **Progression** | Research, memories, scales                                          |
@@ -89,12 +89,16 @@ If MelonLoader is not installed yet:
 
 1. Both players start **Steam**, then DotAGE with the mod loaded.
 2. Press **F8** to open the lobby overlay.
-3. **Host:** Create Lobby → **Copy Code** → send the number to your friend.
-4. **Client:** paste the code → **Join**.
+3. The host selects **Steam friends → Host a friends-only lobby**.
+4. Friends select **Join** next to a player in the lobby. If the lobby is missing, the host can use **Invite friends** or **Steam overlay** to send an invite. Both players should use the same build and Steam App ID.
 5. Host starts a **New Game** or **Load Game**. Clients should already be in the lobby.
 6. Play the shared settlement. **Pass Turn** is gated so everyone is ready before the night/morning continues.
 
-**Local two-copy testing** (same PC): use Host Local / Join Local in the F8 overlay.
+For a code lobby, select **Lobby code → Host a code lobby** and share **Copy code** with the other player. They can use **Lobby code → Paste → Join lobby**. Code lobbies can appear in matchmaking searches. The friends-only option limits access to Steam friends and invitees.
+
+For local testing with two copies on one computer, choose **F8 → Local**, then **Host Local** on one copy and **Join Local** on the other.
+
+The host sends periodic daytime updates for workers, remaining harvests and event gems. Both players need the update for these repairs. During the morning transition, the game can mark interactive Research, Building and Growth tutorials complete so a locked action cannot hold up the group.
 
 ---
 
