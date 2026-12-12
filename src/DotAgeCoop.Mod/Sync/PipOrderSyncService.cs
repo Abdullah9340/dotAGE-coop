@@ -11,7 +11,7 @@ using UnityEngine;
 namespace DotAgeCoop.Sync
 {
 
-    public sealed class PipOrderSyncService
+    public sealed partial class PipOrderSyncService
     {
         private static readonly MethodInfo ActOnWhileWipMethod =
             AccessTools.Method(typeof(Building), "ActOnWhileWIP");
@@ -75,6 +75,7 @@ namespace DotAgeCoop.Sync
         public void Tick()
         {
 
+            TickDaytime();
             if (_hasPendingRetry && Time.unscaledTime <= _pendingRetryUntil)
             {
                 Building building;
@@ -588,6 +589,7 @@ namespace DotAgeCoop.Sync
 
         public void OnReturnedToMain()
         {
+            _nextDaytimeCheck = _ignoreDaytimeUntil = 0f;
             _applyingRemote = false;
             _pendingWorkBuilding = null;
             _pendingWorkBuildings.Clear();
@@ -668,7 +670,7 @@ namespace DotAgeCoop.Sync
                 intent.Flags |= PipOrderFlags.Rollback;
                 RememberClientPendingContext(intent, cancel: true);
 
-                _session.SendToHost(CoopMessageType.PipOrderIntent, CoopProtocol.PackPipOrder(intent));
+                SendWorkIntent(intent);
                 _log.Msg("[PipOrder] Client intent " + action +
                          " @ " + intent.TerrainI + "," + intent.TerrainJ +
                          " CANCEL (click)");
@@ -712,7 +714,7 @@ namespace DotAgeCoop.Sync
 
                 RememberClientPendingContext(intent, cancel);
 
-                _session.SendToHost(CoopMessageType.PipOrderIntent, CoopProtocol.PackPipOrder(intent));
+                SendWorkIntent(intent);
                 if (intent.TargetKind == PipOrderTargetKind.Creature)
                 {
                     _log.Msg("[PipOrder] Client intent " + (WorkAction)intent.WorkAction +
@@ -762,7 +764,7 @@ namespace DotAgeCoop.Sync
 
             intent.Flags |= wantOn ? PipOrderFlags.WantActivate : PipOrderFlags.WantDeactivate;
             intent.WorkerUids = new int[0];
-            _session.SendToHost(CoopMessageType.PipOrderIntent, CoopProtocol.PackPipOrder(intent));
+            SendWorkIntent(intent);
             _log.Msg("[PipOrder] Client want " + (wantOn ? "ACTIVATE" : "DEACTIVATE") +
                      " (built) @ " + intent.TerrainI + "," + intent.TerrainJ);
             return false;
@@ -787,7 +789,7 @@ namespace DotAgeCoop.Sync
             intent.Flags |= PipOrderFlags.WantExchange;
             intent.WorkerUids = new int[0];
             intent.ExchangeId = absoluteExchangeId;
-            _session.SendToHost(CoopMessageType.PipOrderIntent, CoopProtocol.PackPipOrder(intent));
+            SendWorkIntent(intent);
             if (absoluteExchangeId >= 0)
             {
                 _log.Msg("[PipOrder] Client want EXCHANGE set=" + absoluteExchangeId +
@@ -858,7 +860,7 @@ namespace DotAgeCoop.Sync
 
             intent.Flags |= wantOn ? PipOrderFlags.WantActivate : PipOrderFlags.WantDeactivate;
             intent.WorkerUids = new int[0];
-            _session.SendToHost(CoopMessageType.PipOrderIntent, CoopProtocol.PackPipOrder(intent));
+            SendWorkIntent(intent);
             _log.Msg("[PipOrder] Client want " + (wantOn ? "ACTIVATE" : "DEACTIVATE") +
                      " (wip) @ " + intent.TerrainI + "," + intent.TerrainJ);
             return false;
@@ -1001,7 +1003,7 @@ namespace DotAgeCoop.Sync
                 else
                     intent.WorkerUids = new int[0];
 
-                _session.SendToHost(CoopMessageType.PipOrderIntent, CoopProtocol.PackPipOrder(intent));
+                SendWorkIntent(intent);
                 _log.Msg("[PipOrder] Client force-assign intent " + action +
                          " uid=" + (prechosenWorker != null ? prechosenWorker.UID : 0) +
                          " @ " + intent.TerrainI + "," + intent.TerrainJ);
@@ -1045,7 +1047,7 @@ namespace DotAgeCoop.Sync
                 else
                     intent.WorkerUids = new int[0];
 
-                _session.SendToHost(CoopMessageType.PipOrderIntent, CoopProtocol.PackPipOrder(intent));
+                SendWorkIntent(intent);
                 _log.Msg("[PipOrder] Client DirectAddWorker intent " + action +
                          " uid=" + (prechosenWorker != null ? prechosenWorker.UID : 0) +
                          " @ " + intent.TerrainI + "," + intent.TerrainJ);
@@ -1270,6 +1272,9 @@ namespace DotAgeCoop.Sync
         {
             switch (type)
             {
+                case CoopMessageType.DaytimeSnapshot:
+                    ApplyDaytime(payload);
+                    break;
                 case CoopMessageType.PipOrderIntent:
                     if (_session.IsHost)
                         HandleIntent(remote, payload);
@@ -2046,7 +2051,8 @@ namespace DotAgeCoop.Sync
                     if (!building.Activated)
                         building.Activate();
 
-                    if (building.ActionChoice != null)
+                    if (building.ActionChoice != null &&
+                        !(building.ActionChoice.action == action && building.ActionChoice.remainingTurns > 0))
                     {
                         ActionLogic actionLogic = building.ActionLogicFor(action);
                         int turnsRequired = 0;

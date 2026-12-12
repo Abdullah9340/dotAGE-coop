@@ -12,7 +12,7 @@ using Steamworks;
 using UnityEngine;
 using static DotAgeCoop.Net.CoopMessageType;
 
-class Program
+partial class Program
 {
     static int passed;
     static void Check(bool ok, string name)
@@ -561,6 +561,7 @@ class Program
         new Program(false).Save(false, timeout: true);
         MapChecks();
         MapIntegration();
+        DaytimeChecks();
         LocalReconnect();
         Console.WriteLine($"{passed} checks passed");
     }

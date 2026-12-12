@@ -17,4 +17,6 @@ Back up the run first. Try a fresh run on two devices and keep the log from each
 7. Rejoin in a fresh lobby and load a backed-up save. Verify that the guest's own normal save remains available. Repeat with an original 0.1.179 guest for compatibility.
 8. With both players on Auto Sync 2 and a fresh guest profile, finish the day that unlocks Research. Confirm both reach the map, can open Research, and can assign workers after the morning handshake. Repeat for Building and Growth. The daily flow can record those walkthroughs as completed. The global tutorial preference should remain unchanged.
 
+9. Compare a partly harvested field, a depleted field, and the Fear and Hope percentages after an event. Move a worker between fields, then unassign them. Verify both clients agree after six seconds of normal daytime play. Check that the next morning grants output once.
+
 For an isolated Windows mod build, set `DOTAGE_DIR` and override `-p:ModsDir=...` with an absolute staging directory. By default the mod project copies the output into the game installation.

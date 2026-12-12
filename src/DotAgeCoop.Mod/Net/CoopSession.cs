@@ -247,6 +247,7 @@ namespace DotAgeCoop.Net
                 case CoopMessageType.BuildingPlaced:
                 case CoopMessageType.FirstBuildingPlaced:
                 case CoopMessageType.BuildingRemoved:
+                case CoopMessageType.DaytimeSnapshot:
                 case CoopMessageType.BuildingFingerprint:
                 case CoopMessageType.BuildingPlaceRejected:
                 case CoopMessageType.WorldBuildingsSnapshot:

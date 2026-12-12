@@ -44,7 +44,7 @@ namespace DotAgeCoop
             Instance = this;
             try
             {
-                LoggerInstance.Msg("DotAgeCoop 0.1.179 - unofficial automatic session sync 2 (morning tutorials)");
+                LoggerInstance.Msg("DotAgeCoop 0.1.179 - unofficial automatic session sync 3 (daytime repairs)");
                 SaveInstanceConfig.EnsureLoaded();
                 SaveInstanceConfig.LogStatus(LoggerInstance);
 

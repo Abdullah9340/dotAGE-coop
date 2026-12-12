@@ -93,6 +93,8 @@ namespace DotAgeCoop.Net
         EventPhaseAck = 121,
 
         EventInput = 122,
+
+        DaytimeSnapshot = 123,
     }
 
     public static class EventCommitPhase

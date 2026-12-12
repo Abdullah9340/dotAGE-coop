@@ -175,7 +175,7 @@ public class JSONSaveSystem
     public string SavePath => Path.Combine(Dir, Key);
     public string NoPrefixSavePath => SavePath;
 }
-public class Game
+public partial class Game
 {
     public static Game I;
     public static bool Ready;

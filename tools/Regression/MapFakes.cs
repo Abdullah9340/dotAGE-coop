@@ -3,10 +3,10 @@ using DotAgeCoop.Net;
 using MelonLoader;
 using Steamworks;
 
-public enum WorkAction { Upgrade, Task }
+public enum WorkAction { Upgrade, Task, NONE, Use }
 public enum BuildingState { Planning, Ruins }
-public class BuildingDefinition { public int ID; }
-public class Building
+public class BuildingDefinition { public bool IsSelfDepleting; public int ID; }
+public partial class Building
 {
     public MapTerrain terrain;
     public BuildingDefinition definition = new(), actionBuildingDef;
