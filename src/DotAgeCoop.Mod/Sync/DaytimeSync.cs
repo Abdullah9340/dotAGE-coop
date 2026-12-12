@@ -73,12 +73,15 @@ namespace DotAgeCoop.Sync
                 {
                     var b = terrain?.Building;
                     if (b == null || b.definition == null || b.terrain != terrain ||
-                        b.IsState(BuildingState.Planning) || b.IsState(BuildingState.Ruins) ||
+                        b.IsState(BuildingState.Planning) ||
                         !TryCaptureBuildingWorkState(b, out var order) || order.WorkerUids.Length != b.NWorkers)
                         continue;
+                    bool exhausted = IsExhaustedField(b);
+                    if (b.IsState(BuildingState.Ruins) && !exhausted) continue;
                     state.Sites.Add(new DaytimeState.Site {
                         Order = order, Built = b.IsBuilt,
-                        Cap = b.IsBuilt && b.definition.IsSelfDepleting ? b.saveData.Cap : -1
+                        Cap = (b.IsBuilt && b.definition.IsSelfDepleting) || exhausted ? b.saveData.Cap : -1,
+                        Hitpoints = b.CurrentHitpoints, Stage = b.CurrentBuildingStage
                     });
                 }
                 _session.Broadcast(CoopMessageType.DaytimeSnapshot, state.Pack());
@@ -104,14 +107,17 @@ namespace DotAgeCoop.Sync
                     var order = site.Order;
                     bool empty = order.WorkerUids.Length == 0;
                     if (empty != (pass == 0) || !TryResolveBuilding(order, out var b) ||
-                        b.definition == null || b.definition.ID != order.BuildingDefId || b.IsBuilt != site.Built ||
-                        b.IsState(BuildingState.Planning) || b.IsState(BuildingState.Ruins))
+                        b.definition == null || b.definition.ID != order.BuildingDefId || b.IsState(BuildingState.Planning))
                         continue;
-                    if (site.Cap >= 0 && b.IsBuilt && b.definition.IsSelfDepleting && b.saveData.Cap != site.Cap)
+                    bool transitioned = RepairFieldState(b, site);
+                    if (transitioned) caps++;
+                    if (b.IsBuilt != site.Built || b.IsState(BuildingState.Ruins)) continue;
+                    if (site.Cap >= 0 && b.IsBuilt && b.definition.IsSelfDepleting &&
+                        (transitioned || b.saveData.Cap != site.Cap))
                     {
                         // Don't run the game's harvest/refill event or grant output twice.
                         b.saveData.Cap = site.Cap;
-                        caps++;
+                        if (!transitioned) caps++;
                         b.feedback?.RefreshInResourcePopUps();
                         b.feedback?.RefreshOutResourcePopUps();
                         RefreshBuildingProductionLists(b);
@@ -138,6 +144,35 @@ namespace DotAgeCoop.Sync
             }
             catch (Exception ex) { _log.Warning("[Daytime] Apply: " + ex.Message); }
             finally { _applyingRemote = false; }
+        }
+
+        private static bool IsExhaustedField(Building b) =>
+            b.definition.IsCropField && b.definition.AutoRuinsOnDepletion && b.definition.IsSelfDepleting &&
+            b.IsState(BuildingState.Ruins) && b.saveData.Cap == 0 && b.NWorkers == 0;
+
+        private bool RepairFieldState(Building b, DaytimeState.Site site)
+        {
+            // Only depletion ruins are eligible. Never rebuild damaged buildings
+            // or replace construction and upgrade previews.
+            if (!b.definition.IsCropField || !b.definition.AutoRuinsOnDepletion || !b.definition.IsSelfDepleting ||
+                b.IsWip || site.Cap < 0 || b.IsBuilt == site.Built)
+                return false;
+            if (site.Built && site.Cap > 0 && site.Hitpoints > 0 && site.Stage >= 0 && IsExhaustedField(b))
+            {
+                b.SetState(BuildingState.Built);
+                b.CurrentHitpoints = site.Hitpoints;
+                b.ForceBuildingStage(site.Stage);
+                return true;
+            }
+            if (!site.Built && site.Cap == 0 && site.Hitpoints == 0 && b.IsBuilt && site.Order.WorkerUids.Length == 0)
+            {
+                if (b.NWorkers > 0) SyncWorkerRoster(b, WorkAction.Use, 0, Array.Empty<int>(), false);
+                b.saveData.Cap = 0;
+                b.ForceBuildingStage(0);
+                b.SetState(BuildingState.Ruins);
+                return true;
+            }
+            return false;
         }
 
         private bool RepairWorkers(Building b, PipOrderPayload order)

@@ -13,6 +13,7 @@ namespace DotAgeCoop.Net
             public PipOrderPayload Order;
             public bool Built;
             public int Cap; // -1 for buildings without a finite harvest
+            public int Hitpoints, Stage;
         }
 
         internal struct Gem
@@ -43,6 +44,11 @@ namespace DotAgeCoop.Net
                 var order = site.Order;
                 writer.Write(site.Built);
                 writer.Write(site.Cap);
+                if (site.Cap >= 0)
+                {
+                    writer.Write(site.Hitpoints);
+                    writer.Write(site.Stage);
+                }
                 if (order.WorkerUids.Length == 0 && (order.Flags & PipOrderFlags.BuildingActivated) == 0)
                 {
                     writer.Write(0);
@@ -94,6 +100,8 @@ namespace DotAgeCoop.Net
                 {
                     bool built = reader.ReadBoolean();
                     int cap = reader.ReadInt32();
+                    int hp = cap >= 0 ? reader.ReadInt32() : 0;
+                    int stage = cap >= 0 ? reader.ReadInt32() : 0;
                     int length = reader.ReadInt32();
                     if (cap < -1 || length < 0 || length > 300 || length > stream.Length - stream.Position)
                         return false;
@@ -117,7 +125,7 @@ namespace DotAgeCoop.Net
                     foreach (int uid in order.WorkerUids)
                         if (uid == 0 || !workers.Add(uid))
                             return false;
-                    state.Sites.Add(new Site { Built = built, Cap = cap, Order = order });
+                    state.Sites.Add(new Site { Built = built, Cap = cap, Order = order, Hitpoints = hp, Stage = stage });
                 }
                 if (stream.Position != stream.Length)
                     return false;

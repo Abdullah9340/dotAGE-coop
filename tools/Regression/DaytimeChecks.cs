@@ -39,6 +39,15 @@ public partial class Building
     public Building feedback => this;
     public Building assignedPipoPopUp => this;
     public int Cap, current, refreshes;
+    public int CurrentHitpoints = 4;
+    public bool ruined;
+    public void ForceBuildingStage(int stage) => CurrentBuildingStage = stage;
+    public void SetState(BuildingState state)
+    {
+        ruined = state == BuildingState.Ruins;
+        IsBuilt = state == BuildingState.Built;
+        if (ruined) CurrentHitpoints = 0;
+    }
     public int[] uids = Array.Empty<int>();
     public int NWorkers => uids.Length;
     public void RefreshInResourcePopUps() => refreshes++;
@@ -62,6 +71,7 @@ public partial class Game
         var t = new MapTerrain { cell = (x, 2) };
         t.Building = new Building { terrain = t, IsBuilt = true, Cap = cap, uids = workers };
         t.Building.definition.IsSelfDepleting = true;
+        t.Building.definition.IsCropField = t.Building.definition.AutoRuinsOnDepletion = true;
         t.Building.definition.ID = 5;
         tiles.Add(t);
         return t.Building;
@@ -107,7 +117,7 @@ namespace DotAgeCoop.Sync
         private static void RefreshBuildingProductionLists(Building b) {}
         private static bool ApplyActionTarget(Building b, PipOrderPayload order) => true;
         private static void SyncAssignedWorkerIcons(Building b) => b.current = b.NWorkers;
-        private void SyncWorkerRoster(Building b, WorkAction action, int param, int[] uids, bool active, int exchange)
+        private void SyncWorkerRoster(Building b, WorkAction action, int param, int[] uids, bool active, int exchange = -1)
         {
             repairs.Add(b.terrain.cell.i);
             b.uids = uids;
@@ -127,6 +137,9 @@ partial class Program
         Game.I.Site(1, 3, 7);
         Game.I.Site(2, 0);
         Game.I.Site(3, 5);
+        Game.I.Site(4, 0).SetState(BuildingState.Ruins);
+        Game.I.Site(5, 4).CurrentBuildingStage = 2;
+        Game.I.Site(6, 4);
         Game.I.scalesHandler.up.pool.currentValue = 2;
         Game.I.scalesHandler.up.pool.addedValue = 1;
         var sender = new PipOrderSyncService(host.session);
@@ -154,6 +167,11 @@ partial class Program
         Game.I.pip.WorkingBuilding = old;
         var changed = Game.I.Site(3, 8);
         changed.definition.ID++;
+        var depleted = Game.I.Site(4, 2);
+        var refilled = Game.I.Site(5, 0);
+        refilled.SetState(BuildingState.Ruins);
+        var damaged = Game.I.Site(6, 2);
+        damaged.SetState(BuildingState.Ruins);
         var scales = Game.I.scalesHandler;
         scales.down.pool.currentValue = 9;
         void ReceiveState() => guest.Receive(DaytimeSnapshot, packet);
@@ -175,6 +193,10 @@ partial class Program
         Check(field.Cap == 3 && old.Cap == 0 && field.refreshes == 2 && old.refreshes == 2,
             "remaining harvests and depleted fields agree");
         Check(changed.Cap == 8, "skip replacement building at same coordinates");
+        Check(depleted.ruined && depleted.Cap == 0, "exhausted crop becomes depleted without a harvest");
+        Check(refilled.IsBuilt && refilled.Cap == 4 && refilled.CurrentBuildingStage == 2 &&
+              refilled.CurrentHitpoints == 4, "restore field after host refill");
+        Check(damaged.ruined, "a damaged field with remaining crops stays ruined");
         Check(client.repairs.SequenceEqual(new[] { 2, 1 }) && Game.I.pip.WorkingBuilding == field,
             "release old worker assignment before moving it");
         Check(scales.up.pool.currentValue == 2 && scales.up.pool.addedValue == 1 &&

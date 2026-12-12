@@ -4,15 +4,15 @@ using MelonLoader;
 using Steamworks;
 
 public enum WorkAction { Upgrade, Task, NONE, Use }
-public enum BuildingState { Planning, Ruins }
-public class BuildingDefinition { public bool IsSelfDepleting; public int ID; }
+public enum BuildingState { Planning, Ruins, Built }
+public class BuildingDefinition { public bool IsSelfDepleting, IsCropField, AutoRuinsOnDepletion; public int ID; }
 public partial class Building
 {
     public MapTerrain terrain;
     public BuildingDefinition definition = new(), actionBuildingDef;
     public bool isInstantBonus, IsBuilt, IsWip, Planning;
     public int CurrentBuildingStage;
-    public bool IsState(BuildingState state) => state == BuildingState.Planning && Planning;
+    public bool IsState(BuildingState state) => state == BuildingState.Planning ? Planning : state == BuildingState.Ruins && ruined;
     public bool Success;
     public Building ActionLogicFor(WorkAction action) => this;
     public void SetTargets(MapTerrain t, Building b, object target, Building self) {}
