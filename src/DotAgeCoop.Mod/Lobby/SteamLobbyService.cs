@@ -195,6 +195,15 @@ namespace DotAgeCoop.Lobby
             return SteamMatchmaking.GetNumLobbyMembers(_lobbyId);
         }
 
+        public bool IsMember(CSteamID peer)
+        {
+            int count = GetMemberCount();
+            for (int i = 0; i < count; i++)
+                if (GetMember(i) == peer)
+                    return true;
+            return false;
+        }
+
         public CSteamID GetMember(int index)
         {
             return SteamMatchmaking.GetLobbyMemberByIndex(_lobbyId, index);
@@ -322,6 +331,8 @@ namespace DotAgeCoop.Lobby
 
         private void OnLobbyChatUpdate(LobbyChatUpdate_t ev)
         {
+            if (!IsInLobby || ev.m_ulSteamIDLobby != _lobbyId.m_SteamID)
+                return;
             CSteamID user = new CSteamID(ev.m_ulSteamIDUserChanged);
             EChatMemberStateChange state = (EChatMemberStateChange)ev.m_rgfChatMemberStateChange;
 
@@ -353,7 +364,8 @@ namespace DotAgeCoop.Lobby
 
         private void OnP2PSessionRequest(P2PSessionRequest_t ev)
         {
-            SteamNetworking.AcceptP2PSessionWithUser(ev.m_steamIDRemote);
+            if (IsMember(ev.m_steamIDRemote))
+                SteamNetworking.AcceptP2PSessionWithUser(ev.m_steamIDRemote);
         }
 
         private static uint ReadConfiguredAppId()

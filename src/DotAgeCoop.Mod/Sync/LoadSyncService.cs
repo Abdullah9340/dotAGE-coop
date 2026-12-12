@@ -31,8 +31,9 @@ namespace DotAgeCoop.Sync
         private int _chunkSize = ChunkSize;
         private byte[] _buffer;
         private bool[] _chunkGot;
-        private string _recvSaveKey = CoopRecvSaveKey;
-        private object _clientRoutine;
+        private object _receiveRoutine;
+        private object _loadRoutine;
+        private JSONSaveSystem _loadingSaveSystem;
         private bool _clientLoadingGame;
 
         private bool _hostPreTransferActive;
@@ -93,6 +94,12 @@ namespace DotAgeCoop.Sync
             _session = session;
             _log = log;
             _session.MessageReceived += OnMessage;
+            _session.LobbyEnded += OnReturnedToMain;
+            _session.PeerLeft += id =>
+            {
+                _ackedPeers.Remove(id);
+                _hostSendReady = 1 + _ackedPeers.Count;
+            };
         }
 
         public void OnReturnedToMain()
@@ -192,8 +199,8 @@ namespace DotAgeCoop.Sync
                     while (_ackedPeers.Count < clientCount && Time.unscaledTime < deadline)
                     {
                         _hostSendReady = 1 + _ackedPeers.Count;
-                        _hostSendNeeded = Math.Max(_hostSendNeeded, _session.MemberCount);
-                        clientCount = Math.Max(clientCount, _hostSendNeeded - 1);
+                        _hostSendNeeded = Math.Max(1, _session.MemberCount);
+                        clientCount = _hostSendNeeded - 1;
                         yield return null;
                     }
 
@@ -228,12 +235,15 @@ namespace DotAgeCoop.Sync
             if (!_session.Active || _session.IsHost)
                 return;
 
-            StopClientRoutine();
+            if (_clientLoadingGame)
+                return;
+
+            // SaveTransferBegin and HostGameStarted can arrive in either order.
+            // The receiver owns the write, the loader waits for the completed file.
             _clientLoadingGame = true;
             _clientWaitingForHost = false;
-            _clientReceiving = false;
             _log.Msg("[LoadSync] Client loading received save");
-            _clientRoutine = MelonCoroutines.Start(ClientLoadFromDiskCO(payload));
+            _loadRoutine = MelonCoroutines.Start(ClientLoadFromDiskCO(payload));
         }
 
         public void BeginClientStagedLoad(GameBootstrapPayload payload)
@@ -327,18 +337,16 @@ namespace DotAgeCoop.Sync
 
         private IEnumerator ClientReceivePushCO()
         {
-            _clientReceiving = true;
-            _clientWaitingForHost = false;
-            _saveReadyOnDisk = false;
-
+            // Begin, chunks and end may all be processed before this first frame.
             float deadline = Time.unscaledTime + 120f;
             while (!_transferComplete && !_transferFailed && Time.unscaledTime < deadline)
                 yield return null;
 
             if (_transferFailed || !_transferComplete || _buffer == null)
             {
+                if (!_transferFailed)
+                    FailClient("receive-timeout");
                 _log.Error("[LoadSync] Receive failed: " + _transferFailReason);
-                _clientReceiving = false;
                 yield break;
             }
 
@@ -348,16 +356,20 @@ namespace DotAgeCoop.Sync
                 if (ss == null)
                     throw new Exception("saveSystemGame is not JSONSaveSystem");
 
-                ss.ForceSaveKey(_recvSaveKey);
-                string path = ss.SavePath;
-                string dir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                    Directory.CreateDirectory(dir);
-
-                File.WriteAllBytes(path, _buffer);
-                _log.Msg("[LoadSync] Wrote " + _buffer.Length + " bytes → " + path);
-
-                ss.ForceSaveKey("game");
+                try
+                {
+                    ss.ForceSaveKey(CoopRecvSaveKey);
+                    string path = ss.SavePath;
+                    string dir = Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(dir))
+                        Directory.CreateDirectory(dir);
+                    File.WriteAllBytes(path, _buffer);
+                    _log.Msg("[LoadSync] Wrote " + _buffer.Length + " bytes to " + path);
+                }
+                finally
+                {
+                    ss.ForceSaveKey("game");
+                }
             }
             catch (Exception ex)
             {
@@ -368,10 +380,22 @@ namespace DotAgeCoop.Sync
 
             _saveReadyOnDisk = true;
             _clientReceiving = false;
-            _clientWaitingForHost = true;
+            _clientWaitingForHost = !_clientLoadingGame;
             _session.SendToHost(CoopMessageType.SaveTransferAck);
-            _log.Msg("[LoadSync] SaveTransferAck sent — waiting for host LoadGame");
+            _log.Msg("[LoadSync] SaveTransferAck sent");
             _buffer = null;
+
+            // If the host abandons loading but stays in the lobby, don't lock input forever.
+            float waitForStart = Time.unscaledTime + 180f;
+            while (_clientWaitingForHost && Time.unscaledTime < waitForStart)
+                yield return null;
+            if (_clientWaitingForHost)
+            {
+                _clientWaitingForHost = false;
+                _saveReadyOnDisk = false;
+                FailClient("host-start-timeout");
+                _log.Warning("[LoadSync] Host did not start the game after the transfer");
+            }
         }
 
         private IEnumerator ClientLoadFromDiskCO(GameBootstrapPayload payload)
@@ -395,42 +419,17 @@ namespace DotAgeCoop.Sync
             {
                 _log.Warning("[LoadSync] No pre-pushed save — requesting from host");
                 ResetClientTransfer();
-                _clientReceiving = true;
                 _session.SendToHost(CoopMessageType.SaveTransferRequest);
-
-                float waitReq = Time.unscaledTime + 90f;
-                while (!_transferComplete && !_transferFailed && Time.unscaledTime < waitReq)
-                    yield return null;
-
-                if (_transferComplete && _buffer != null)
-                {
-                    try
-                    {
-                        JSONSaveSystem ss = Game.I.saveSystemGame as JSONSaveSystem;
-                        if (ss == null)
-                            throw new Exception("saveSystemGame missing");
-                        ss.ForceSaveKey(_recvSaveKey);
-                        string path = ss.SavePath;
-                        string dir = Path.GetDirectoryName(path);
-                        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                            Directory.CreateDirectory(dir);
-                        File.WriteAllBytes(path, _buffer);
-                        _saveReadyOnDisk = true;
-                        _buffer = null;
-                        try { ss.ForceSaveKey("game"); }
-                        catch { }
-                    }
-                    catch (Exception ex)
-                    {
-                        _log.Error("[LoadSync] Fallback write: " + ex);
-                    }
-                }
-
-                _clientReceiving = false;
             }
+
+            float waitReq = Time.unscaledTime + 90f;
+            while (!_saveReadyOnDisk && !_transferFailed && Time.unscaledTime < waitReq)
+                yield return null;
 
             if (!_saveReadyOnDisk)
             {
+                StopReceiver();
+                FailClient("save-unavailable");
                 _log.Error("[LoadSync] Cannot load — save not on disk");
                 _clientLoadingGame = false;
                 yield break;
@@ -440,35 +439,41 @@ namespace DotAgeCoop.Sync
 
             try
             {
-                JSONSaveSystem ss = Game.I.saveSystemGame as JSONSaveSystem;
-                if (ss != null)
-                    ss.ForceSaveKey(_recvSaveKey);
+                _loadingSaveSystem = Game.I.saveSystemGame as JSONSaveSystem;
+                if (_loadingSaveSystem == null)
+                    throw new Exception("saveSystemGame missing");
+                _loadingSaveSystem.ForceSaveKey(CoopRecvSaveKey);
 
                 Game.I.startGameController.LoadGame_Immediate(checkSaveProfile: false);
             }
             catch (Exception ex)
             {
+                RestoreLocalSaveKey();
+                _saveReadyOnDisk = false;
                 _log.Error("[LoadSync] LoadGame_Immediate: " + ex);
                 _clientLoadingGame = false;
                 yield break;
             }
 
             float t0 = Time.unscaledTime;
+            bool loaded = false;
             while (Time.unscaledTime - t0 < 180f)
             {
                 if (Game.Ready && Game.I != null && Game.I.GameIsStarted() && !Game.I.IsCurrentlyLoading)
+                {
+                    loaded = true;
                     break;
+                }
                 yield return null;
             }
 
-            try
+            RestoreLocalSaveKey();
+            if (!loaded)
             {
-                JSONSaveSystem ss = Game.I.saveSystemGame as JSONSaveSystem;
-                if (ss != null)
-                    ss.ForceSaveKey("game");
-            }
-            catch
-            {
+                _saveReadyOnDisk = false;
+                _clientLoadingGame = false;
+                _log.Error("[LoadSync] Load timed out, withholding ClientInGame");
+                yield break;
             }
 
             try
@@ -511,7 +516,6 @@ namespace DotAgeCoop.Sync
             _chunkSize = ChunkSize;
             _buffer = null;
             _chunkGot = null;
-            _recvSaveKey = CoopRecvSaveKey;
         }
 
         private void OnMessage(CSteamID remote, CoopMessageType type, byte[] payload)
@@ -548,14 +552,18 @@ namespace DotAgeCoop.Sync
 
         private void OnClientBeginPush(byte[] payload)
         {
+            if (_loadingSaveSystem != null || (_clientLoadingGame && _saveReadyOnDisk))
+                return;
+            StopReceiver();
+            _clientWaitingForHost = false;
+            _saveReadyOnDisk = false;
             ResetClientTransfer();
             HandleBegin(payload);
             if (_transferFailed)
                 return;
 
-            _clientWaitingForHost = false;
-            StopClientRoutine();
-            _clientRoutine = MelonCoroutines.Start(ClientReceivePushCO());
+            _clientReceiving = true;
+            _receiveRoutine = MelonCoroutines.Start(ClientReceivePushCO());
         }
 
         private void OnClientAck(CSteamID remote)
@@ -582,7 +590,8 @@ namespace DotAgeCoop.Sync
                 return;
             }
 
-            if (total <= 0 || total > MaxSaveBytes || chunks < 0 || chunks > 4096)
+            if (total <= 0 || total > MaxSaveBytes || chunkSize <= 0 || chunkSize > ChunkSize ||
+                chunks > 4096 || chunks != 1 + (total - 1) / chunkSize)
             {
                 FailClient("begin-limits");
                 return;
@@ -590,12 +599,10 @@ namespace DotAgeCoop.Sync
 
             _totalBytes = total;
             _chunkCount = chunks;
-            _chunkSize = chunkSize > 0 ? chunkSize : ChunkSize;
+            _chunkSize = chunkSize;
             _receivedBytes = 0;
             _buffer = new byte[total];
-            _chunkGot = new bool[Math.Max(1, chunks)];
-            if (!string.IsNullOrEmpty(key))
-                _recvSaveKey = key;
+            _chunkGot = new bool[chunks];
             _transferComplete = false;
             _transferFailed = false;
             _log.Msg("[LoadSync] Begin transfer total=" + total + " chunks=" + chunks);
@@ -616,9 +623,9 @@ namespace DotAgeCoop.Sync
                 return;
 
             int offset = index * _chunkSize;
-            if (offset < 0 || offset + data.Length > _buffer.Length)
+            if (data == null || data.Length != Math.Min(_chunkSize, _buffer.Length - offset))
             {
-                _log.Warning("[LoadSync] Chunk overflow index=" + index);
+                FailClient("chunk-length-" + index);
                 return;
             }
 
@@ -643,19 +650,12 @@ namespace DotAgeCoop.Sync
                 return;
             }
 
-            if (_chunkGot != null)
+            if (_buffer == null || _transferFailed || _receivedBytes != _totalBytes)
             {
-                for (int i = 0; i < _chunkGot.Length; i++)
-                {
-                    if (!_chunkGot[i])
-                    {
-                        FailClient("missing-chunk-" + i);
-                        return;
-                    }
-                }
+                FailClient("incomplete-transfer");
+                return;
             }
 
-            _receivedBytes = _totalBytes;
             _transferComplete = true;
             _log.Msg("[LoadSync] Transfer end OK (" + _totalBytes + " bytes)");
         }
@@ -695,13 +695,34 @@ namespace DotAgeCoop.Sync
                 CoopProtocol.PackSaveTransferEnd(true, "ok"));
         }
 
+        private void RestoreLocalSaveKey()
+        {
+            if (_loadingSaveSystem == null)
+                return;
+            try { _loadingSaveSystem.ForceSaveKey("game"); }
+            catch (Exception ex) { _log.Error("[LoadSync] Restore save key: " + ex); }
+            _loadingSaveSystem = null;
+        }
+
+        private void StopReceiver()
+        {
+            if (_receiveRoutine == null)
+                return;
+            try { MelonCoroutines.Stop(_receiveRoutine); }
+            catch { }
+            _receiveRoutine = null;
+        }
+
         private void StopClientRoutine()
         {
-            if (_clientRoutine == null)
-                return;
-            try { MelonCoroutines.Stop(_clientRoutine); }
-            catch { }
-            _clientRoutine = null;
+            StopReceiver();
+            if (_loadRoutine != null)
+            {
+                try { MelonCoroutines.Stop(_loadRoutine); }
+                catch { }
+                _loadRoutine = null;
+            }
+            RestoreLocalSaveKey();
         }
     }
 }

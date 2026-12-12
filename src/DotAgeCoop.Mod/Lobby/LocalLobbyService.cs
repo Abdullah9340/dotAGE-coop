@@ -24,6 +24,7 @@ namespace DotAgeCoop.Lobby
         private volatile bool _isHost;
         private volatile bool _stopping;
         private string _status = "Local idle";
+        private bool _peerJoined;
         private int _nextPeerId = 2;
 
         public bool IsActive { get { return _active; } }
@@ -47,6 +48,7 @@ namespace DotAgeCoop.Lobby
         }
 
         public event Action LobbyChanged;
+        public event Action<ulong> PeerLeft;
 
         public LocalLobbyService(MelonLogger.Instance log)
         {
@@ -71,7 +73,8 @@ namespace DotAgeCoop.Lobby
                 _status = "LOCAL HOST on 127.0.0.1:" + port;
                 _log.Msg(_status);
 
-                _acceptThread = new Thread(AcceptLoop);
+                var listener = _listener;
+                _acceptThread = new Thread(() => AcceptLoop(listener));
                 _acceptThread.IsBackground = true;
                 _acceptThread.Start();
 
@@ -79,9 +82,9 @@ namespace DotAgeCoop.Lobby
             }
             catch (Exception ex)
             {
+                Leave();
                 _status = "Local host failed: " + ex.Message;
                 _log.Error(_status);
-                Leave();
             }
         }
 
@@ -93,25 +96,27 @@ namespace DotAgeCoop.Lobby
         public void Join(string host, int port)
         {
             Leave();
+            TcpClient client = null;
             try
             {
                 _stopping = false;
                 _isHost = false;
-                TcpClient client = new TcpClient();
+                client = new TcpClient();
                 client.NoDelay = true;
                 client.Connect(host, port);
                 _serverLink = new PeerConnection(client, 1, OnPeerPacket, OnPeerDead);
-                _serverLink.Start();
                 _active = true;
+                _serverLink.Start();
                 _status = "LOCAL CLIENT -> " + host + ":" + port;
                 _log.Msg(_status);
                 RaiseChanged();
             }
             catch (Exception ex)
             {
+                client?.Close();
+                Leave();
                 _status = "Local join failed: " + ex.Message;
                 _log.Error(_status);
-                Leave();
             }
         }
 
@@ -143,6 +148,8 @@ namespace DotAgeCoop.Lobby
                 for (int i = 0; i < _peers.Count; i++)
                     _peers[i].Close();
                 _peers.Clear();
+                _inbox.Clear();
+                _peerJoined = false;
             }
 
             _isHost = false;
@@ -157,12 +164,20 @@ namespace DotAgeCoop.Lobby
 
             lock (_gate)
             {
+                if (_peerJoined)
+                {
+                    _peerJoined = false;
+                    RaiseChanged();
+                }
+
                 for (int i = _peers.Count - 1; i >= 0; i--)
                 {
                     if (!_peers[i].Alive)
                     {
+                        ulong id = _peers[i].PeerId;
                         _peers[i].Close();
                         _peers.RemoveAt(i);
+                        PeerLeft?.Invoke(id);
                         RaiseChanged();
                     }
                 }
@@ -180,7 +195,10 @@ namespace DotAgeCoop.Lobby
         {
             lock (_gate)
             {
-                if (_inbox.Count == 0)
+                while (_isHost && _inbox.Count > 0 &&
+                       !_peers.Exists(peer => peer.PeerId == _inbox.Peek().PeerId))
+                    _inbox.Dequeue();
+                if (!_active || _inbox.Count == 0)
                 {
                     peerId = 0;
                     payload = null;
@@ -253,17 +271,23 @@ namespace DotAgeCoop.Lobby
             }
         }
 
-        private void AcceptLoop()
+        private void AcceptLoop(TcpListener listener)
         {
-            while (!_stopping && _listener != null)
+            while (!_stopping && _listener == listener)
             {
                 try
                 {
-                    TcpClient client = _listener.AcceptTcpClient();
+                    TcpClient client = listener.AcceptTcpClient();
                     client.NoDelay = true;
                     int id;
                     lock (_gate)
                     {
+                        if (_stopping || _listener != listener)
+                        {
+                            client.Close();
+                            return;
+                        }
+                        _peerJoined = true;
                         id = _nextPeerId++;
                         PeerConnection peer = new PeerConnection(client, (ulong)id, OnPeerPacket, OnPeerDead);
                         _peers.Add(peer);
@@ -272,7 +296,6 @@ namespace DotAgeCoop.Lobby
 
                     _status = "LOCAL HOST — peers: " + (MemberCount - 1);
                     _log.Msg("Local peer connected id=" + id);
-                    RaiseChanged();
                 }
                 catch (SocketException)
                 {
@@ -291,18 +314,18 @@ namespace DotAgeCoop.Lobby
             }
         }
 
-        private void OnPeerPacket(ulong peerId, byte[] data)
+        private void OnPeerPacket(PeerConnection source, byte[] data)
         {
             lock (_gate)
             {
-                _inbox.Enqueue(new IncomingPacket(peerId, data));
+                if (_active && (source == _serverLink || _peers.Contains(source)))
+                    _inbox.Enqueue(new IncomingPacket(source.PeerId, data));
             }
         }
 
         private void OnPeerDead(ulong peerId)
         {
             _log.Msg("Local peer disconnected id=" + peerId);
-            RaiseChanged();
         }
 
         private void RaiseChanged()
@@ -328,7 +351,7 @@ namespace DotAgeCoop.Lobby
         {
             private readonly TcpClient _client;
             private readonly NetworkStream _stream;
-            private readonly Action<ulong, byte[]> _onPacket;
+            private readonly Action<PeerConnection, byte[]> _onPacket;
             private readonly Action<ulong> _onDead;
             private readonly Thread _readThread;
             private volatile bool _alive = true;
@@ -336,7 +359,7 @@ namespace DotAgeCoop.Lobby
             public ulong PeerId { get; private set; }
             public bool Alive { get { return _alive && _client.Connected; } }
 
-            public PeerConnection(TcpClient client, ulong peerId, Action<ulong, byte[]> onPacket, Action<ulong> onDead)
+            public PeerConnection(TcpClient client, ulong peerId, Action<PeerConnection, byte[]> onPacket, Action<ulong> onDead)
             {
                 _client = client;
                 PeerId = peerId;
@@ -400,7 +423,7 @@ namespace DotAgeCoop.Lobby
                         if (!ReadExact(body, len))
                             break;
 
-                        _onPacket(PeerId, body);
+                        _onPacket(this, body);
                     }
                 }
                 catch

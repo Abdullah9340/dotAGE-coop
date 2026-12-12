@@ -38,6 +38,8 @@ namespace DotAgeCoop.Sync
         private bool _localReady;
         private bool _allowExecute;
         private bool _executing;
+        private bool _passTurnObserved;
+        private int _gateGeneration;
 
         private bool _passTurnPastMidpoint;
         private int _readyCount;
@@ -323,6 +325,32 @@ namespace DotAgeCoop.Sync
             _session = session;
             _log = log;
             _session.MessageReceived += OnMessage;
+            _session.LobbyEnded += OnReturnedToMain;
+            _session.PeerLeft += OnPeerLeft;
+        }
+
+        private void OnPeerLeft(ulong id)
+        {
+            _readyPeers.Remove(id);
+            _morningDonePeers.Remove(id);
+            _rosterAckPeers.Remove(id);
+            if (!_session.HasCoopPartner)
+            {
+                ClearWaitingGate("partner-left");
+                return;
+            }
+            if (!_session.IsHost)
+                return;
+
+            _neededCount = _morningNeededCount = _session.CoopMemberCount;
+            _readyCount = _readyPeers.Count;
+            _morningReadyCount = _morningDonePeers.Count;
+            if (_rosterSyncing && _rosterAckPeers.Count >= _morningNeededCount)
+                HostFinishMorningUnlock();
+            else if (_localMorningDone && _morningReadyCount >= _morningNeededCount)
+                HostBeginMorningWorldSync();
+            else if (_localReady && _readyCount >= _neededCount)
+                HostExecute(_turnId);
         }
 
         public void Tick()
@@ -512,6 +540,8 @@ namespace DotAgeCoop.Sync
 
         public void ClearWaitingGate(string reason)
         {
+            _gateGeneration++;
+            _passTurnObserved = false;
             ResetGate();
             ResetMorningGate();
             _blockWorldUntilMorningReady = false;
@@ -583,7 +613,7 @@ namespace DotAgeCoop.Sync
         {
             if (!_session.Active || !_session.HasCoopPartner)
                 return;
-            if (_morningUnlocked && !_blockWorldUntilMorningReady)
+            if (!_blockWorldUntilMorningReady || _passTurnObserved)
                 return;
             if (_waitingForMorningPeers || _rosterSyncing || _executing || _localReady)
                 return;
@@ -656,7 +686,7 @@ namespace DotAgeCoop.Sync
 
         public void OnLocalPassTurnMidpoint()
         {
-            if (!_session.Active)
+            if (!_session.Active || !_session.HasCoopPartner)
             {
                 ResetGate();
                 return;
@@ -696,6 +726,13 @@ namespace DotAgeCoop.Sync
 
         public IEnumerator WrapPassTurnCoroutine(IEnumerator original)
         {
+            // The game's time phase can lag behind PassTurnCO during a cutscene.
+            _passTurnObserved = true;
+            return RunPassTurn(original, _gateGeneration);
+        }
+
+        private IEnumerator RunPassTurn(IEnumerator original, int generation)
+        {
             if (original != null)
             {
                 while (true)
@@ -719,14 +756,17 @@ namespace DotAgeCoop.Sync
                 }
             }
 
-            if (!_session.Active || !_session.HasCoopPartner)
+            if (generation != _gateGeneration || !_session.Active || !_session.HasCoopPartner)
                 yield break;
 
-            yield return WaitForMorningPeersCO();
+            _passTurnObserved = false;
+            yield return WaitForMorningPeersCO(generation);
         }
 
-        private IEnumerator WaitForMorningPeersCO()
+        private IEnumerator WaitForMorningPeersCO(int generation)
         {
+            if (generation != _gateGeneration || !_session.Active || !_session.HasCoopPartner)
+                yield break;
             string morningId = "morning_" + SafeCurrentDay();
 
             if (_morningUnlocked)
@@ -743,6 +783,8 @@ namespace DotAgeCoop.Sync
 
             _waitingForMorningPeers = true;
             _rosterSyncing = false;
+            if (_morningId != morningId)
+                _morningDonePeers.Clear();
             _morningId = morningId;
             _morningNeededCount = Math.Max(1, _session.CoopMemberCount);
             _morningReadyCount = Math.Max(1, _morningDonePeers.Count);
@@ -768,8 +810,11 @@ namespace DotAgeCoop.Sync
                 _session.SendToHost(CoopMessageType.PassTurnPeerDone, CoopProtocol.StringPayload(_morningId));
             }
 
-            while (!_morningUnlocked)
+            while (generation == _gateGeneration && _waitingForMorningPeers && !_morningUnlocked &&
+                   _session.Active && _session.HasCoopPartner)
                 yield return null;
+            if (generation != _gateGeneration || !_morningUnlocked)
+                yield break;
 
             _log.Msg("[Turn] Morning barrier released — day play unlocked");
         }
@@ -966,11 +1011,13 @@ namespace DotAgeCoop.Sync
                     {
                         if (status.StepId.StartsWith("morning_", StringComparison.Ordinal))
                         {
+                            if (IgnoreMorningPacket(status.StepId))
+                                return;
                             _morningId = status.StepId;
                             _morningReadyCount = status.ReadyCount;
                             _morningNeededCount = Math.Max(1, status.NeededCount);
 
-                            if (_localMorningDone || _morningUnlocked)
+                            if (_localMorningDone)
                                 _waitingForMorningPeers = true;
 
                             TryCatchUpFromMorningId(status.StepId);
@@ -990,6 +1037,8 @@ namespace DotAgeCoop.Sync
                         }
                         else
                         {
+                            if (_executing || status.StepId != CurrentTurnId())
+                                return;
                             _turnId = status.StepId;
                             _readyCount = status.ReadyCount;
                             _neededCount = Math.Max(1, status.NeededCount);
@@ -1007,7 +1056,9 @@ namespace DotAgeCoop.Sync
                     break;
 
                 case CoopMessageType.PassTurnStarted:
-                    ApplyExecute(CoopProtocol.ReadString(payload));
+                    string turn = CoopProtocol.ReadString(payload);
+                    if (turn == CurrentTurnId() && !_blockWorldUntilMorningReady)
+                        ApplyExecute(turn);
                     break;
 
                 case CoopMessageType.PassTurnPeerDone:
@@ -1027,7 +1078,9 @@ namespace DotAgeCoop.Sync
                     break;
 
                 case CoopMessageType.PassTurnMorningAllReady:
-                    ApplyMorningUnlocked(CoopProtocol.ReadString(payload));
+                    string unlock = CoopProtocol.ReadString(payload);
+                    if (!IgnoreMorningPacket(unlock))
+                        ApplyMorningUnlocked(unlock);
                     break;
 
                 case CoopMessageType.PassTurnCompleted:
@@ -1049,29 +1102,9 @@ namespace DotAgeCoop.Sync
             if (_morningUnlocked)
                 return;
 
-            if (!string.IsNullOrEmpty(morningId) && morningId.StartsWith("morning_", StringComparison.Ordinal))
-            {
-                if (string.IsNullOrEmpty(_morningId) || !_morningId.StartsWith("morning_", StringComparison.Ordinal))
-                {
-                    _morningId = morningId;
-                }
-                else if (!string.Equals(_morningId, morningId, StringComparison.Ordinal))
-                {
-
-                    int curDay = ParseMorningDay(_morningId);
-                    int incomingDay = ParseMorningDay(morningId);
-                    if (incomingDay >= curDay)
-                    {
-                        _log.Msg("[Turn] Morning id migrate " + _morningId + " → " + morningId);
-                        _morningId = morningId;
-                    }
-                    else
-                    {
-                        _log.Msg("[Turn] Accepting PeerDone id " + morningId +
-                                 " (keeping " + _morningId + ")");
-                    }
-                }
-            }
+            if (IgnoreMorningPacket(morningId) || _morningWorldSyncStarted)
+                return;
+            _morningId = morningId;
 
             if (peerId == 0)
             {
@@ -1100,6 +1133,19 @@ namespace DotAgeCoop.Sync
                 HostBeginMorningWorldSync();
         }
 
+        private bool IgnoreMorningPacket(string morningId)
+        {
+            if (_morningUnlocked || !_blockWorldUntilMorningReady)
+                return true;
+            if (!string.IsNullOrEmpty(_morningId))
+                return _morningId != morningId;
+            // A faster peer may finish the next morning before our midpoint.
+            int day = ParseMorningDay(morningId);
+            int local = SafeCurrentDayInt();
+            return day < local || day > local + 1 ||
+                   (!_passTurnPastMidpoint && _executing && day == local);
+        }
+
         private static int ParseMorningDay(string morningId)
         {
             if (string.IsNullOrEmpty(morningId) || !morningId.StartsWith("morning_", StringComparison.Ordinal))
@@ -1120,8 +1166,9 @@ namespace DotAgeCoop.Sync
                 return;
             }
 
-            if (!string.IsNullOrEmpty(morningId))
-                _morningId = morningId;
+            if (IgnoreMorningPacket(morningId))
+                return;
+            _morningId = morningId;
 
             TryCatchUpFromMorningId(morningId);
 
@@ -1156,31 +1203,9 @@ namespace DotAgeCoop.Sync
             if (!_session.IsHost)
                 return;
 
-            if (!_rosterSyncing && !_morningUnlocked)
-            {
-
-                if (string.IsNullOrEmpty(_morningId) && !string.IsNullOrEmpty(morningId))
-                    _morningId = morningId;
-            }
-
-            if (!string.IsNullOrEmpty(morningId) &&
-                !string.IsNullOrEmpty(_morningId) &&
-                !string.Equals(_morningId, morningId, StringComparison.Ordinal))
-            {
-
-                int curDay = ParseMorningDay(_morningId);
-                int incomingDay = ParseMorningDay(morningId);
-                if (incomingDay >= curDay)
-                {
-                    _log.Msg("[Turn] Roster ACK id migrate " + _morningId + " → " + morningId);
-                    _morningId = morningId;
-                }
-                else
-                {
-                    _log.Msg("[Turn] Accepting Roster ACK id " + morningId +
-                             " (keeping " + _morningId + ")");
-                }
-            }
+            if (!_rosterSyncing || _morningUnlocked || !_morningWorldSyncStarted ||
+                peerId == 0 || string.IsNullOrEmpty(morningId) || morningId != _morningId)
+                return;
 
             _rosterAckPeers.Add(peerId);
             int needed = Math.Max(1, _session.CoopMemberCount);
@@ -1277,8 +1302,8 @@ namespace DotAgeCoop.Sync
 
         private void MarkReady(ulong peerId, string turnId)
         {
-            if (string.IsNullOrEmpty(turnId))
-                turnId = CurrentTurnId();
+            if (peerId == 0 || _executing || _blockWorldUntilMorningReady || turnId != CurrentTurnId())
+                return;
 
             if (_turnId != turnId)
             {
@@ -1298,7 +1323,7 @@ namespace DotAgeCoop.Sync
             byte[] statusPayload = CoopProtocol.PackDialogueReadyStatus(turnId, ready, needed);
             _session.Broadcast(CoopMessageType.PassTurnReadyStatus, statusPayload);
 
-            if (ready >= needed)
+            if (_localReady && ready >= needed)
                 HostExecute(turnId);
         }
 
@@ -1318,6 +1343,8 @@ namespace DotAgeCoop.Sync
                 return;
 
             _executing = true;
+            _passTurnObserved = false;
+            _morningId = string.Empty;
             _localReady = false;
 
             _waitingForMorningPeers = false;
@@ -1375,7 +1402,7 @@ namespace DotAgeCoop.Sync
             if (!_executing)
                 yield break;
 
-            if (IsPassTurnRunning())
+            if (_passTurnObserved || IsPassTurnRunning())
                 yield break;
 
             _log.Warning("[Turn] PassTurn still not running after execute — one deferred retry");
@@ -1399,7 +1426,7 @@ namespace DotAgeCoop.Sync
             yield return null;
             yield return null;
 
-            if (_executing && !IsPassTurnRunning())
+            if (_executing && !_passTurnObserved && !IsPassTurnRunning())
             {
                 _log.Error("[Turn] PassTurn failed to start — releasing false morning lock");
                 ResetGate();
@@ -1498,7 +1525,7 @@ namespace DotAgeCoop.Sync
 
                 bool playAfter = false;
                 try { playAfter = game.IsPlayTime(); } catch { }
-                if (playAfter && SafeCurrentDayInt() == dayBefore &&
+                if (!_passTurnObserved && playAfter && SafeCurrentDayInt() == dayBefore &&
                     game.passTurnController != null)
                 {
                     MelonLogger.Warning("[DotAgeCoop] GoToNextDay no-op — forcing PassTurn");

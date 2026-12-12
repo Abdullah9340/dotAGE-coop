@@ -44,7 +44,7 @@ namespace DotAgeCoop
             Instance = this;
             try
             {
-                LoggerInstance.Msg("DotAgeCoop 0.1.179 - force NewCreature defs + RandomTerrain cells");
+                LoggerInstance.Msg("DotAgeCoop 0.1.179 - unofficial session sync fix (F10 dialogue click, host F9 release)");
                 SaveInstanceConfig.EnsureLoaded();
                 SaveInstanceConfig.LogStatus(LoggerInstance);
 
@@ -90,6 +90,13 @@ namespace DotAgeCoop
 
             try
             {
+                if (!Overlay.Visible)
+                {
+                    if (Input.GetKeyDown(KeyCode.F9))
+                        DialogueSync.ReleaseWaitingClicks();
+                    else if (Input.GetKeyDown(KeyCode.F10))
+                        DialogueSync.ClickVisibleDialogue();
+                }
                 Lobby.Tick();
                 Session.Tick();
                 TurnSync.Tick();

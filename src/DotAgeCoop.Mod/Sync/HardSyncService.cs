@@ -28,6 +28,8 @@ namespace DotAgeCoop.Sync
             _session = session;
             _log = log;
             _session.MessageReceived += OnMessage;
+            _session.LobbyEnded += OnReturnedToMain;
+            _session.PeerLeft += id => _ackPeers.Remove(id);
         }
 
         public void Tick()
@@ -49,6 +51,12 @@ namespace DotAgeCoop.Sync
 
         public void OnReturnedToMain()
         {
+            if (_hostRoutine != null)
+            {
+                try { MelonCoroutines.Stop(_hostRoutine); }
+                catch { }
+                _hostRoutine = null;
+            }
             FinishLocal("return-to-main");
         }
 

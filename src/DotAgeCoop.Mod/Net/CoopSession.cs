@@ -12,7 +12,12 @@ namespace DotAgeCoop.Net
         private readonly LocalLobbyService _local;
         private readonly MelonLogger.Instance _log;
         private readonly List<string> _chatLog = new List<string>();
-        private readonly HashSet<ulong> _knownRemotePeers = new HashSet<ulong>();
+        private string _joinedLobby;
+        private ulong _steamHost;
+        private bool _wasLocal;
+
+        public event Action<ulong> PeerLeft;
+        public event Action LobbyEnded;
 
         public bool Active
         {
@@ -39,15 +44,7 @@ namespace DotAgeCoop.Net
             get { return CoopMemberCount > 1; }
         }
 
-        public int CoopMemberCount
-        {
-            get
-            {
-                int lobby = MemberCount;
-                int fromPeers = 1 + _knownRemotePeers.Count;
-                return Math.Max(lobby, fromPeers);
-            }
-        }
+        public int CoopMemberCount { get { return MemberCount; } }
 
         public ulong SelfId
         {
@@ -91,13 +88,7 @@ namespace DotAgeCoop.Net
             _steam.PeerLeft += OnSteamPeerLeft;
             _steam.LobbyChanged += OnSteamLobbyChanged;
             _local.LobbyChanged += OnLocalLobbyChanged;
-        }
-
-        private void NoteRemotePeer(ulong steamId)
-        {
-            if (steamId == 0 || steamId == SelfId)
-                return;
-            _knownRemotePeers.Add(steamId);
+            _local.PeerLeft += id => PeerLeft?.Invoke(id);
         }
 
         public void Tick()
@@ -151,7 +142,6 @@ namespace DotAgeCoop.Net
                 _log.Warning("[Session] Leave steam: " + ex.Message);
             }
 
-            _knownRemotePeers.Clear();
             if (left)
             {
                 _log.Msg("[Session] Left all lobbies" +
@@ -239,10 +229,40 @@ namespace DotAgeCoop.Net
                 return;
             }
 
-            NoteRemotePeer(remote.m_SteamID);
+            if (!Active || (!_local.IsActive && !_steam.IsMember(remote)))
+                return;
+
+            if (FromHostOnly(type) &&
+                (IsHost || remote.m_SteamID != (_local.IsActive ? 1UL : _steamHost)))
+                return;
             HandleMessage(remote, type, payload);
             if (MessageReceived != null)
                 MessageReceived(remote, type, payload);
+        }
+
+        private static bool FromHostOnly(CoopMessageType type)
+        {
+            switch (type)
+            {
+                case CoopMessageType.DialogueReadyStatus:
+                case CoopMessageType.DialogueAdvance:
+                case CoopMessageType.PassTurnReadyStatus:
+                case CoopMessageType.PassTurnStarted:
+                case CoopMessageType.PassTurnCompleted:
+                case CoopMessageType.PassTurnMorningRoster:
+                case CoopMessageType.PassTurnMorningAllReady:
+                case CoopMessageType.HostGameStarted:
+                case CoopMessageType.LoadReadyStatus:
+                case CoopMessageType.LoadAllReady:
+                case CoopMessageType.SaveTransferBegin:
+                case CoopMessageType.SaveTransferChunk:
+                case CoopMessageType.SaveTransferEnd:
+                case CoopMessageType.HardSyncBegin:
+                case CoopMessageType.HardSyncEnd:
+                    return true;
+                default:
+                    return false;
+            }
         }
 
         private void HandleMessage(CSteamID remote, CoopMessageType type, byte[] payload)
@@ -269,7 +289,6 @@ namespace DotAgeCoop.Net
 
         private void OnSteamPeerJoined(CSteamID peer)
         {
-            NoteRemotePeer(peer.m_SteamID);
             if (_local.IsActive || !IsHost)
                 return;
             SendTo(peer, CoopMessageType.Welcome, CoopProtocol.StringPayload("welcome to DotAgeCoop"));
@@ -277,19 +296,30 @@ namespace DotAgeCoop.Net
 
         private void OnSteamPeerLeft(CSteamID peer)
         {
-            _knownRemotePeers.Remove(peer.m_SteamID);
+            if (_local.IsActive)
+                return;
+            if (peer.m_SteamID == _steamHost && !_steam.IsHost)
+            {
+                // Steam can migrate lobby ownership, but the game state has no host migration.
+                _steam.LeaveLobby();
+                return;
+            }
+            PeerLeft?.Invoke(peer.m_SteamID);
         }
 
         private void OnSteamLobbyChanged()
         {
             if (_local.IsActive)
                 return;
-            if (!_steam.IsInLobby)
-            {
-                _knownRemotePeers.Clear();
+
+            string lobby = _steam.LobbyCode;
+            if (_joinedLobby == lobby)
                 return;
-            }
-            if (!_steam.IsHost)
+            if (!string.IsNullOrEmpty(_joinedLobby))
+                LobbyEnded?.Invoke();
+            _joinedLobby = lobby;
+            _steamHost = _steam.IsInLobby ? _steam.GetLobbyOwner().m_SteamID : 0;
+            if (_steam.IsInLobby && !_steam.IsHost)
             {
                 SendToHost(CoopMessageType.Hello, CoopProtocol.StringPayload("hello"));
                 SendToHost(CoopMessageType.HostGameRequest);
@@ -298,21 +328,14 @@ namespace DotAgeCoop.Net
 
         private void OnLocalLobbyChanged()
         {
-            if (!_local.IsActive)
-            {
-                if (!_steam.IsInLobby)
-                    _knownRemotePeers.Clear();
+            if (_wasLocal == _local.IsActive)
                 return;
-            }
-
-            if (_local.IsHost)
-            {
-
-            }
-            else
+            _wasLocal = _local.IsActive;
+            if (!_wasLocal)
+                LobbyEnded?.Invoke();
+            else if (!_local.IsHost)
             {
                 SendToHost(CoopMessageType.Hello, CoopProtocol.StringPayload("hello-local"));
-
                 SendToHost(CoopMessageType.HostGameRequest);
             }
         }

@@ -108,6 +108,12 @@ namespace DotAgeCoop.Sync
             _session = session;
             _log = log;
             _session.MessageReceived += OnMessage;
+            _session.LobbyEnded += ResetLobby;
+            _session.PeerLeft += id =>
+            {
+                _loadReadyPeers.Remove(id);
+                TryUnlockLoadWait();
+            };
 
             try
             {
@@ -121,6 +127,14 @@ namespace DotAgeCoop.Sync
             catch
             {
             }
+        }
+
+        private void ResetLobby()
+        {
+            StopJoinRoutine();
+            _joining = _clientLoadJoin = _hasHostPayload = _broadcastThisRun = false;
+            _runEpoch = _ignoreHostStartsThroughEpoch = 0;
+            ClearLoadWait();
         }
 
         public void Tick()
@@ -566,6 +580,9 @@ namespace DotAgeCoop.Sync
                 return;
             }
 
+            if (_hasHostPayload && data.RunEpoch > 0 && data.RunEpoch <= _lastHostPayload.RunEpoch)
+                return;
+
             if (data.RunEpoch > 0 && data.RunEpoch <= _ignoreHostStartsThroughEpoch)
             {
                 _log.Msg("[Bootstrap] Ignoring HostGameStarted epoch " + data.RunEpoch +
@@ -580,15 +597,15 @@ namespace DotAgeCoop.Sync
                 return;
             }
 
-            _lastHostPayload = data;
-            _hasHostPayload = true;
-            BeginLoadWait(isHost: false);
-
             if (_joining)
             {
                 _log.Msg("[Bootstrap] Already joining — ignore duplicate");
                 return;
             }
+
+            _lastHostPayload = data;
+            _hasHostPayload = true;
+            BeginLoadWait(isHost: false);
 
             if (GameReady() && Game.I.GameIsStarted())
             {
@@ -636,7 +653,8 @@ namespace DotAgeCoop.Sync
                 ModMain.Instance.LoadSync.BeginClientLoadFromReceivedSave(data);
 
                 float t0 = Time.unscaledTime;
-                while (Time.unscaledTime - t0 < 180f)
+                // Includes the pre-push, fallback request and game load deadlines.
+                while (Time.unscaledTime - t0 < 335f)
                 {
                     if (!ModMain.Instance.LoadSync.IsClientStagedLoading)
                         break;
@@ -1381,6 +1399,8 @@ namespace DotAgeCoop.Sync
 
         private void OnLoadAllReady()
         {
+            if (_loadUnlocked)
+                return;
             _waitingForLoad = false;
             _loadUnlocked = true;
             _hasPendingClientInGame = false;
@@ -1393,13 +1413,7 @@ namespace DotAgeCoop.Sync
             try { RestoreGameplayHudAfterJoin(); }
             catch { }
 
-            if (ModMain.Instance != null)
-            {
-                if (ModMain.Instance.DialogueSync != null)
-                    ModMain.Instance.DialogueSync.ClearWaitingGate("load-all-ready");
-                if (ModMain.Instance.TurnSync != null)
-                    ModMain.Instance.TurnSync.ClearWaitingGate("load-all-ready");
-            }
+            // Dialogue and turn gates belong to the run. The intro may already have votes.
 
             if (_session.IsHost && ModMain.Instance != null)
             {
@@ -1418,7 +1432,8 @@ namespace DotAgeCoop.Sync
 
         private void UpdateLoadInputLayer()
         {
-            bool hold = ShouldHardBlockInput();
+            var prompt = BlocksPlayInput ? DialogueSyncService.VisibleDialogue() : null;
+            bool hold = BlocksPlayInput && (prompt == null || !prompt.RequiresClickToAdvance);
             if (hold)
                 HoldLoadInputLayer();
             else
